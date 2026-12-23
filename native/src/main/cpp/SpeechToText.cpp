@@ -146,11 +146,14 @@ TranscribeResult transcribe(const std::vector<float> &audio, const std::string &
                 inWord = true;
                 word.start = std::max<int64_t>(0, start) / 100.0;
                 word.p = token.p;
+                word.t0 = token.t0 / 100.0;
+                word.dtw = token.t_dtw / 100.0;
             } else {
                 word.p = std::min(word.p, token.p);
             }
             word.text += piece;
             word.end = std::max<int64_t>(start, end) / 100.0;
+            word.t1 = token.t1 / 100.0;
             if (start < 0 || end < start) continue;
             if (first < 0) first = start;
             last = std::max(last, end);

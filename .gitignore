@@ -26,3 +26,6 @@ bin/
 keystore.properties
 *.jks
 *.keystore
+
+# Local-only diagnostic media (personal recordings): never committed
+**/assets/_local_*

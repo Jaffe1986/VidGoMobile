@@ -237,8 +237,12 @@ JNIEXPORT jstring JNICALL Java_com_videotbd_nativelib_NativeAudio_whisperTranscr
             if (w) out += ',';
             out += "{\"text\":";
             jsonString(out, validUtf8(s.words[w].text));
-            std::snprintf(num, sizeof num, ",\"start\":%.3f,\"end\":%.3f,\"p\":%.3f}", s.words[w].start, s.words[w].end, s.words[w].p);
+            const WordTime &wt = s.words[w];
+            char extra[96];
+            std::snprintf(num, sizeof num, ",\"start\":%.3f,\"end\":%.3f,\"p\":%.3f", wt.start, wt.end, wt.p);
+            std::snprintf(extra, sizeof extra, ",\"t0\":%.3f,\"t1\":%.3f,\"dtw\":%.3f}", wt.t0, wt.t1, wt.dtw);
             out += num;
+            out += extra;
         }
         out += "]}";
     }

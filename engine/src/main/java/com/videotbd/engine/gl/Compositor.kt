@@ -128,6 +128,11 @@ class Compositor(private val context: Context) {
 
     private class Tex(val id: Int, val w: Int, val h: Int)
 
+    private companion object {
+        /** Karaoke highlight lead: a word lights up this much before its spoken start. */
+        const val HIGHLIGHT_LEAD_US = 80_000L
+    }
+
     private class Prog(val id: Int) {
         private val locs = HashMap<String, Int>()
         fun loc(name: String) = locs.getOrPut(name) { GLES30.glGetUniformLocation(id, name) }
@@ -768,26 +773,22 @@ class Compositor(private val context: Context) {
     }
 
     private fun drawCaption(t: Long) {
-        val c: Caption = Captions.at(project.captions, t) ?: return
+        val raw: Caption = Captions.at(project.captions, t) ?: return
+        // Word times made safe for highlighting (every word, the last one included, gets its turn inside the
+        // caption); also fixes captions saved before this was enforced.
+        val c = raw.copy(words = Captions.normalizeWords(raw.words, raw.startUs, raw.endUs))
         val style = project.captionStyle
-        val active = if (style.wordHighlight) c.words.indexOfLast { it.startUs <= t } else -1
+        // Highlight a touch early, as karaoke does, so it feels in time with the voice.
+        val active = if (style.wordHighlight) c.words.indexOfLast { it.startUs - HIGHLIGHT_LEAD_US <= t } else -1
         val local = t - c.startUs
         val left = c.endUs - t
         val text = if (style.uppercase) c.text.uppercase() else c.text
         // Typewriter: words appear as they are spoken (or evenly over 70 % of the caption without word times).
         val visible = if (style.animation != "typewriter") Int.MAX_VALUE else {
-            val spoken = c.words.count { it.startUs <= t }
+            val spoken = c.words.count { it.startUs - HIGHLIGHT_LEAD_US <= t }
             if (c.words.isNotEmpty()) {
-                var at = 0
-                var shown = 0
-                for ((i, w) in c.words.withIndex()) {
-                    val token = if (style.uppercase) w.text.trim().uppercase() else w.text.trim()
-                    val k = text.indexOf(token, at)
-                    if (k < 0) continue
-                    at = k + token.length
-                    if (i < spoken) shown = at
-                }
-                shown
+                // Up to the end of the last word spoken so far (by position, like the highlight).
+                if (spoken <= 0) 0 else Captions.highlightRange(text, c.words, spoken - 1)?.let { it.last + 1 } ?: text.length
             } else (text.length * (local / (c.durationUs * 0.7)).coerceIn(0.0, 1.0)).roundToInt()
         }
         val key = "cap|${c.id}|${c.text.hashCode()}|${style.hashCode()}|$active|$visible|$width x $height"

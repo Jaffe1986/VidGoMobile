@@ -119,4 +119,60 @@ class CaptionsTest {
         assertEquals(s(3.0), r[1].startUs)
         assertEquals(s(3.5), r[1].endUs)
     }
+
+    // ---- karaoke word timing (user report: "Everybody's fed, goats are fed" skipped the last "fed") ----
+
+    private fun w(t: String, a: Double, b: Double) = Word(t, s(a), s(b))
+
+    @Test
+    fun lastWordAtTheCaptionEndStillGetsItsTurn() {
+        // The project's real data: the last word started exactly when the caption ended.
+        val words = listOf(w("everybody's", 1.08, 1.42), w("fed", 1.86, 2.86), w("goats", 7.2, 7.38), w("are", 7.38, 8.38), w("fed", 8.98, 8.98))
+        val n = Captions.normalizeWords(words, s(1.08), s(8.98))
+        assertEquals(5, n.size)
+        assertTrue(n.last().startUs < s(8.98))
+        // It is placed one typical word gap after "are" (7.38 + 0.4), near where it is spoken (7.5-7.7 s).
+        assertEquals(s(7.78), n.last().startUs)
+        assertTrue("strictly increasing", n.zipWithNext().all { (a, b) -> b.startUs > a.startUs })
+        assertEquals(s(8.98), n.last().endUs)
+        // Words that were fine keep their times.
+        assertEquals(listOf(s(1.08), s(1.86), s(7.2), s(7.38)), n.take(4).map { it.startUs })
+        // Highlight lookup finds each word, including the second "fed".
+        val text = "everybody's fed goats are fed"
+        assertEquals(26..28, Captions.highlightRange(text, n, 4))
+        assertEquals(12..14, Captions.highlightRange(text, n, 1))
+    }
+
+    @Test
+    fun aRealPauseBeforeTheLastWordIsKept() {
+        // "I went ... home": the last word starts well before the caption end, so it stays where it was spoken.
+        val words = listOf(w("I", 0.0, 0.2), w("went", 0.2, 0.5), w("home", 2.5, 2.9))
+        val n = Captions.normalizeWords(words, 0, s(3.5))
+        assertEquals(s(2.5), n.last().startUs)
+    }
+
+    @Test
+    fun correctingWordsKeepsTheirTiming() {
+        // Whisper heard "Go to fed." and the user corrected it to "goats are fed".
+        val words = listOf(w("Go", 7.08, 7.26), w("to", 7.26, 7.52), w("fed.", 7.52, 8.3))
+        var list = listOf(Caption(id = "c", startUs = s(7.08), endUs = s(8.3), text = "Go to fed.", words = words))
+        list = Captions.setText(list, "c", "goats are fed")
+        assertEquals(listOf("goats", "are", "fed"), list[0].words.map { it.text })
+        assertEquals(listOf(s(7.08), s(7.26), s(7.52)), list[0].words.map { it.startUs })
+        // Adding a word keeps the unchanged words' times and fits the new one in.
+        list = Captions.setText(list, "c", "the goats are fed")
+        assertEquals(listOf("the", "goats", "are", "fed"), list[0].words.map { it.text })
+        assertEquals(s(7.26), list[0].words[2].startUs)
+        assertEquals(s(7.52), list[0].words[3].startUs)
+        assertTrue(list[0].words[0].startUs < list[0].words[1].startUs)
+    }
+
+    @Test
+    fun highlightIgnoresCaseAndPunctuationWhenWordCountsDiffer() {
+        val words = listOf(w("Everybody's", 1.2, 1.4), w("fed.", 1.6, 2.0), w("fed.", 7.5, 8.0))
+        // Text has an extra word, so position mapping can't be used; the search still finds the second "fed".
+        val text = "Everybody's fed, and FED"
+        assertEquals(21..23, Captions.highlightRange(text, words, 2))
+        assertEquals(12..15, Captions.highlightRange(text, words, 1))
+    }
 }

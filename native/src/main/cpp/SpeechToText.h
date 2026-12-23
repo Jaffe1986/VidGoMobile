@@ -13,6 +13,8 @@ struct WordTime {
     std::string text;
     double start = 0, end = 0;
     float p = 1;
+    /// The two timing methods, for diagnostics: whisper's token timestamps (t0/t1) and DTW alignment.
+    double t0 = -1, t1 = -1, dtw = -1;
 };
 
 struct Segment {

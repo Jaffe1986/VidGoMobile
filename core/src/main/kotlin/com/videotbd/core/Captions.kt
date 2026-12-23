@@ -110,7 +110,7 @@ object Captions {
             }
             if (end <= start) continue
             val words = t.words.map { it.copy(startUs = it.startUs + offsetUs, endUs = it.endUs + offsetUs) }
-            result.add(Caption(startUs = start, endUs = end, text = t.text.trim(), words = words))
+            result.add(Caption(startUs = start, endUs = end, text = t.text.trim(), words = normalizeWords(words, start, end)))
         }
         return result
     }
@@ -121,11 +121,105 @@ object Captions {
 
     fun setText(list: List<Caption>, id: String, text: String): List<Caption> = list.map { c ->
         if (c.id != id) c else {
-            // Keep word timings while the words are the same; otherwise spread the new words evenly.
             val tokens = text.split(Regex("\\s+")).filter { it.isNotBlank() }
-            val words = if (c.words.map { it.text.trim() } == tokens) c.words else spreadWords(tokens, c.startUs, c.endUs)
-            c.copy(text = text, words = words)
+            c.copy(text = text, words = normalizeWords(retext(c.words, tokens, c.startUs, c.endUs), c.startUs, c.endUs))
         }
+    }
+
+    /** Lower case without punctuation, for comparing a word with its caption text ("Fed." matches "fed"). */
+    fun normalizeToken(t: String): String = t.lowercase().filter { it.isLetterOrDigit() || it == '\'' }
+
+    /**
+     * New words for edited caption text, keeping the timing of what was spoken. Same word count (a correction
+     * such as "Go to" -> "goats are"): each new word takes its predecessor's times. Otherwise unchanged words
+     * (matched by a longest common subsequence) keep their times and new words are fitted between them.
+     */
+    fun retext(old: List<Word>, tokens: List<String>, start: Long, end: Long): List<Word> {
+        if (tokens.isEmpty()) return emptyList()
+        if (old.isEmpty()) return spreadWords(tokens, start, end)
+        if (old.size == tokens.size) return old.mapIndexed { i, w -> w.copy(text = tokens[i]) }
+        val a = old.map { normalizeToken(it.text) }
+        val b = tokens.map { normalizeToken(it) }
+        val lcs = Array(a.size + 1) { IntArray(b.size + 1) }
+        for (i in a.indices.reversed()) for (j in b.indices.reversed())
+            lcs[i][j] = if (a[i] == b[j] && a[i].isNotEmpty()) lcs[i + 1][j + 1] + 1 else maxOf(lcs[i + 1][j], lcs[i][j + 1])
+        // Matched new word index -> old word.
+        val matched = HashMap<Int, Word>()
+        var i = 0
+        var j = 0
+        while (i < a.size && j < b.size) {
+            when {
+                a[i] == b[j] && a[i].isNotEmpty() -> { matched[j] = old[i]; i++; j++ }
+                lcs[i + 1][j] >= lcs[i][j + 1] -> i++
+                else -> j++
+            }
+        }
+        // Fill runs of new words between matched anchors (or the caption edges) evenly.
+        val out = ArrayList<Word>(tokens.size)
+        var k = 0
+        while (k < tokens.size) {
+            val m = matched[k]
+            if (m != null) { out.add(m.copy(text = tokens[k])); k++; continue }
+            var e = k
+            while (e < tokens.size && matched[e] == null) e++
+            val from = out.lastOrNull()?.endUs ?: start
+            val to = matched[e]?.startUs ?: end
+            out.addAll(spreadWords(tokens.subList(k, e), from, maxOf(from + 1, to)))
+            k = e
+        }
+        return out
+    }
+
+    /**
+     * Word timings made safe for highlighting inside [start, end): in order, every word starting inside the
+     * caption with room left for the words after it (so the last word gets its turn), each ending where the
+     * next begins.
+     */
+    fun normalizeWords(words: List<Word>, start: Long, end: Long): List<Word> {
+        var ws = words.filter { it.text.isNotBlank() }
+        if (ws.isEmpty() || end <= start) return ws
+        val n = ws.size
+        // Whisper's alignment often puts a phrase's last word on the very end of the segment (where the caption
+        // ends) instead of where it is spoken. That word would get no time at all: place it one typical word
+        // gap after the previous word instead.
+        if (n >= 2 && ws.last().startUs >= end - minOf(50_000L, (end - start) / 20)) {
+            val gaps = ws.dropLast(1).zipWithNext { a, b -> b.startUs - a.startUs }.filter { it in 1..1_000_000 }.sorted()
+            val typical = (gaps.getOrNull(gaps.size / 2) ?: 300_000L).coerceIn(150_000L, 400_000L)
+            ws = ws.dropLast(1) + ws.last().copy(startUs = ws[n - 2].startUs + typical)
+        }
+        val span = end - start
+        // A small gap between words (fast speech keeps its rhythm) and a real turn for the last word.
+        val gap = minOf(60_000L, span / (2L * n)).coerceAtLeast(1)
+        val lastTurn = minOf(250_000L, span / (2L * n)).coerceAtLeast(1)
+        val starts = LongArray(n)
+        for ((i, w) in ws.withIndex()) { // spoken order = text order: never reorder
+            // Not before the previous word (plus a gap), and early enough to leave room for the words after it.
+            val lo = if (i == 0) start else starts[i - 1] + gap
+            val hi = maxOf(lo, end - lastTurn - gap * (n - 1 - i))
+            starts[i] = w.startUs.coerceIn(lo, hi).coerceAtMost(end - 1)
+        }
+        return ws.mapIndexed { i, w -> w.copy(startUs = starts[i], endUs = if (i + 1 < n) starts[i + 1] else end) }
+    }
+
+    /**
+     * The characters of [text] to highlight for word [index]: by position when the text has as many words as
+     * [words] (the usual case, even after corrections), otherwise by a case- and punctuation-blind search.
+     */
+    fun highlightRange(text: String, words: List<Word>, index: Int): IntRange? {
+        if (index < 0 || index >= words.size) return null
+        val spans = Regex("\\S+").findAll(text).map { it.range }.toList()
+        if (spans.size == words.size) return spans[index]
+        val want = normalizeToken(words[index].text)
+        // Walk the earlier words first so repeats ("fed ... fed") find the right occurrence.
+        var from = 0
+        for (k in 0..index) {
+            val target = normalizeToken(words[k].text)
+            val hit = spans.withIndex().firstOrNull { (si, r) -> si >= from && normalizeToken(text.substring(r)) == target }
+            if (hit == null) { if (k == index) return null else continue }
+            if (k == index) return if (target == want) hit.value else null
+            from = hit.index + 1
+        }
+        return null
     }
 
     fun spreadWords(tokens: List<String>, start: Long, end: Long): List<Word> {
@@ -156,7 +250,7 @@ object Captions {
         if (i < 0 || i + 1 >= list.size) return list
         val a = list[i]
         val b = list[i + 1]
-        val merged = a.copy(endUs = b.endUs, text = a.text.trim() + " " + b.text.trim(), words = a.words + b.words)
+        val merged = a.copy(endUs = b.endUs, text = a.text.trim() + " " + b.text.trim(), words = normalizeWords(a.words + b.words, a.startUs, b.endUs))
         return list.take(i) + merged + list.drop(i + 2)
     }
 

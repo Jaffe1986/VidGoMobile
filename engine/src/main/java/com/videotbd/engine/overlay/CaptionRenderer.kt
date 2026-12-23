@@ -15,6 +15,7 @@ import android.text.style.ForegroundColorSpan
 import com.videotbd.core.Caption
 import com.videotbd.core.CaptionPosition
 import com.videotbd.core.CaptionStyle
+import com.videotbd.core.Captions
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -35,18 +36,10 @@ class CaptionRenderer {
         }
         val text = if (style.uppercase) caption.text.uppercase() else caption.text
         val spannable = SpannableString(text)
-        if (style.wordHighlight && activeWord >= 0 && activeWord < caption.words.size) {
-            // Find the word in the text (words follow the text's order).
-            var from = 0
-            for ((i, word) in caption.words.withIndex()) {
-                val token = if (style.uppercase) word.text.trim().uppercase() else word.text.trim()
-                val at = text.indexOf(token, from)
-                if (at < 0) continue
-                if (i == activeWord) {
-                    spannable.setSpan(ForegroundColorSpan(style.highlightColor), at, at + token.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    break
-                }
-                from = at + token.length
+        if (style.wordHighlight) {
+            // By word position in the text (robust to corrections, case and punctuation).
+            Captions.highlightRange(text, caption.words, activeWord)?.let { r ->
+                spannable.setSpan(ForegroundColorSpan(style.highlightColor), r.first, r.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
         // Typewriter: the rest of the text is laid out but not drawn, so the shown part doesn't move.
