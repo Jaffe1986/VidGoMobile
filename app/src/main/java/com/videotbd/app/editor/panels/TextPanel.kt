@@ -145,7 +145,8 @@ private fun FontTab(s: TextStyle, apply: ((TextStyle) -> TextStyle) -> Unit) {
         IconButton(onClick = { apply { it.copy(italic = !it.italic) } }) { Icon(Icons.Default.FormatItalic, "Italic", tint = if (s.italic) Palette.Accent else Palette.Text) }
         Spacer(Modifier.weight(1f))
         GhostButton("Import font", icon = Icons.Default.Add, onClick = {
-            pickers.openDocument(arrayOf("font/ttf", "font/otf", "font/sfnt", "application/x-font-ttf", "application/x-font-otf", "application/font-sfnt", "application/vnd.ms-opentype", "application/octet-stream")) { uri ->
+            // Font files are often typed application/octet-stream by downloads: accept any file, check the extension.
+            pickers.openDocument(arrayOf("*/*")) { uri ->
                 val u = importFont(ctx, uri)
                 if (u != null) {
                     version++

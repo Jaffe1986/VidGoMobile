@@ -354,7 +354,11 @@ private fun TransformRow(label: String, value: Float, range: ClosedFloatingPoint
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
             colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Palette.Text, activeTrackColor = Palette.Accent, inactiveTrackColor = Palette.Surface2),
         )
-        NumberField(value, unit) { v -> onChange(v.coerceIn(range.start * 4, range.endInclusive * 4)); onDone() }
+        NumberField(value, unit) { v ->
+            // Typed values may go past the slider: down to a quarter of a positive minimum, or 4x either way.
+            val lo = if (range.start > 0f) range.start / 4 else range.start * 4
+            onChange(v.coerceIn(lo, range.endInclusive * 4)); onDone()
+        }
     }
 }
 
@@ -411,15 +415,36 @@ fun CropPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
 @Composable
 fun TransitionPanel(vm: EditorViewModel, p: Project, clipId: String, close: () -> Unit) {
     val c = p.clipById(clipId)
-    if (c == null) { close(); return }
+    if (c == null) {
+        androidx.compose.runtime.LaunchedEffect(Unit) { close() }
+        return
+    }
     val tr = c.transitionIn
     val idx = p.main.clips.indexOfFirst { it.id == clipId }
     val prev = p.main.clips.getOrNull(idx - 1)
     val maxD = (minOf(prev?.durationUs ?: 0, c.durationUs) / 2).coerceAtLeast(TimelineEdit.MIN_CLIP_US)
     var duration by remember(clipId) { mutableStateOf(tr?.durationUs ?: minOf(800_000L, maxD)) }
-    PanelScaffold("Transition", close) {
+    PanelScaffold("Transition", close, actions = {
+        Text(
+            "Apply to all", color = Palette.Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+                vm.edit { TimelineEdit.setTransitionAll(it, tr) }
+                Errors.toast(if (tr == null) "Removed all transitions" else "Applied to all cuts")
+            }.padding(horizontal = 10.dp, vertical = 8.dp),
+        )
+    }) {
+        // Duration first, so it stays in view above the grid.
+        ValueSlider("Duration", duration / 1e6f, 0.1f..(maxD / 1e6f).coerceAtLeast(0.11f),
+            onChange = { v ->
+                duration = (v * 1e6).toLong()
+                if (tr != null) vm.edit("trd-$clipId") { TimelineEdit.setTransition(it, clipId, tr.copy(durationUs = duration)) }
+            }, onDone = { vm.seal() }, display = { "%.1fs".format(it) }, enabled = tr != null)
         Scroll {
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+            androidx.compose.foundation.layout.FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly, verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Tile("None", tr == null, { vm.edit { TimelineEdit.setTransition(it, clipId, null) } }) { Text("—", color = Palette.Muted, fontSize = 20.sp) }
                 for (info in TransitionCatalog.all) {
                     Tile(info.name, tr?.type == info.id, {
@@ -427,17 +452,6 @@ fun TransitionPanel(vm: EditorViewModel, p: Project, clipId: String, close: () -
                         vm.seek((c.startUs - 300_000).coerceAtLeast(0), true)
                     }) { TransitionGlyph(info.id) }
                 }
-            }
-            ValueSlider("Duration", duration / 1e6f, 0.1f..(maxD / 1e6f).coerceAtLeast(0.11f),
-                onChange = { v ->
-                    duration = (v * 1e6).toLong()
-                    if (tr != null) vm.edit("trd-$clipId") { TimelineEdit.setTransition(it, clipId, tr.copy(durationUs = duration)) }
-                }, onDone = { vm.seal() }, display = { "%.1fs".format(it) })
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                GhostButton("Apply to all", onClick = {
-                    vm.edit { TimelineEdit.setTransitionAll(it, tr) }
-                    Errors.toast(if (tr == null) "Removed all transitions" else "Applied to all cuts")
-                })
             }
         }
     }
@@ -500,7 +514,16 @@ fun MaskPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 for (s in MaskShape.entries) {
                     Tile(cap(s.name.lowercase()), m.shape == s, {
-                        vm.editClip { it.copy(mask = if (s == MaskShape.NONE) null else (it.mask ?: Mask()).copy(shape = s)) }
+                        vm.editClip { cl ->
+                            if (s == MaskShape.NONE) return@editClip cl.copy(mask = null)
+                            var mk = (cl.mask ?: Mask()).copy(shape = s)
+                            // Round shapes start round: height is a fraction of the layer height, so scale it by the aspect.
+                            if (s == MaskShape.CIRCLE || s == MaskShape.HEART || s == MaskShape.STAR) {
+                                val a = vm.current?.let { layerAspect(it, cl) } ?: 1f
+                                mk = mk.copy(height = com.videotbd.core.anim((mk.width.value * a).coerceIn(0.02f, 2f)))
+                            }
+                            cl.copy(mask = mk)
+                        }
                     }, size = 52.dp) { MaskGlyph(s) }
                 }
             }
@@ -514,6 +537,15 @@ fun MaskPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
             ToggleRow("Invert", m.invert, { inv -> set { mk, _ -> mk.copy(invert = inv) } }, enabled = on)
         }
     }
+}
+
+/** The layer's displayed width / height (rotation and crop applied); 1 when unknown. */
+fun layerAspect(p: Project, c: Clip): Float {
+    val m = p.mediaById(c.mediaId) ?: return 1f
+    val sideways = m.rotation % 180 != 0
+    val w = (if (sideways) m.height else m.width) * (1 - c.crop.left - c.crop.right)
+    val h = (if (sideways) m.width else m.height) * (1 - c.crop.top - c.crop.bottom)
+    return if (w > 0 && h > 0) w / h else 1f
 }
 
 @Composable
@@ -671,7 +703,7 @@ fun BeatsPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
     PanelScaffold("Beats", close) {
         Scroll {
             Text(
-                if (c.beatsUs.isEmpty()) "Find the beats of this music to snap cuts to them." else "${c.beatsUs.size} beats" + (bpm?.let { " · %.0f BPM".format(it) } ?: ""),
+                if (c.beatsUs.isEmpty()) "Find the beats of this music to snap cuts to them." else "${c.beatsUs.size} beats" + ((bpm ?: bpmOf(c.beatsUs))?.let { " · %.0f BPM".format(it) } ?: ""),
                 color = Palette.Text, fontSize = 14.sp, modifier = Modifier.padding(16.dp),
             )
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -682,12 +714,23 @@ fun BeatsPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
                 SectionLabel("Auto-cut the main track to the beat")
                 PillRow {
                     for (n in listOf(1, 2, 4, 8)) Pill(if (n == 1) "Every beat" else "Every $n beats", false, {
+                        val before = vm.current
                         vm.edit { pr -> safe("Auto-cut", pr) { com.videotbd.ai.BeatSync.autoCutToBeats(pr, c.id, n) } }
+                        // The cuts move by fractions of a second: say what happened.
+                        Errors.toast(if (vm.current == before) "The cuts are already on the beat" else "Cut points moved to the beat")
                     })
                 }
             }
         }
     }
+}
+
+/** Tempo from the median gap between beats. */
+private fun bpmOf(beats: List<Long>): Double? {
+    if (beats.size < 3) return null
+    val gaps = beats.sorted().zipWithNext { a, b -> b - a }.filter { it > 0 }.sorted()
+    val median = gaps.getOrNull(gaps.size / 2) ?: return null
+    return 60_000_000.0 / median
 }
 
 fun detectBeats(vm: EditorViewModel, clipId: String, onBpm: (Double) -> Unit = {}) {

@@ -27,6 +27,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -219,6 +221,9 @@ fun EditorScreen(projectId: String, onBack: () -> Unit) {
     val menu by vm.menu.collectAsState()
     val busy by vm.busy.collectAsState()
     var renaming by remember { mutableStateOf(false) }
+    // Kept across panels (the toolbar leaves composition while a panel is open); reset on a new selection or menu.
+    val toolbarScroll = androidx.compose.foundation.rememberScrollState()
+    androidx.compose.runtime.LaunchedEffect(selection, menu) { toolbarScroll.scrollTo(0) }
 
     BackHandler {
         when {
@@ -247,13 +252,15 @@ fun EditorScreen(projectId: String, onBack: () -> Unit) {
                     BoxWithConstraints(Modifier.fillMaxWidth()) {
                         if (pv != null) {
                             val maxH = if (pv.tall) 460.dp else 360.dp
-                            Box(Modifier.fillMaxWidth().imePadding().heightIn(max = maxH)) {
+                            // A steady minimum height, except with the keyboard up (the preview needs that room).
+                            val imeUp = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+                            Box(Modifier.fillMaxWidth().background(Palette.Bg1).imePadding().heightIn(min = if (imeUp) 0.dp else 300.dp, max = if (imeUp) 220.dp else maxH)) {
                                 PanelHost(vm, p, pv)
                             }
                         } else {
                             Column {
                                 Timeline(vm, p, Modifier.fillMaxWidth().height(236.dp), onAddMain = actions.addMain, onAddAudio = { vm.menu.value = Menu.AUDIO })
-                                BottomToolbar(vm, p, actions)
+                                BottomToolbar(vm, p, actions, toolbarScroll)
                             }
                         }
                     }
@@ -368,7 +375,7 @@ fun KeyDiamondIcon(filled: Boolean, enabled: Boolean, size: androidx.compose.ui.
 private data class Tool(val icon: ImageVector, val label: String, val enabled: Boolean = true, val badge: String? = null, val onClick: () -> Unit)
 
 @Composable
-private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorActions) {
+private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorActions, scroll: androidx.compose.foundation.ScrollState) {
     val selection by vm.selection.collectAsState()
     val menu by vm.menu.collectAsState()
     val playhead by vm.playhead.collectAsState()
@@ -494,7 +501,7 @@ private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorAction
             ) { Icon(Icons.Default.ChevronLeft, "Back", tint = Palette.Text, modifier = Modifier.size(28.dp)) }
             Box(Modifier.width(1.dp).height(40.dp).background(Palette.Border))
         }
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).horizontalScroll(scroll).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             for (t in tools) ToolButton(t.icon, t.label, t.onClick, enabled = t.enabled, badge = t.badge)
         }
     }

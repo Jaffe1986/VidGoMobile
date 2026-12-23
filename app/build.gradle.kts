@@ -14,7 +14,16 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1"
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+    }
+
+    // One APK per ABI: phones get arm64-v8a only (about half the size of a fat APK); x86_64 is for emulators.
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = false
+        }
     }
 
     buildTypes {

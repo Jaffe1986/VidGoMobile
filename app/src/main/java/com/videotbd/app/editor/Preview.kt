@@ -398,7 +398,11 @@ private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.wai
 }
 
 /** Keeps the scale/rotate handle reachable when the layer fills the frame. */
-private fun insetHandle(h: Offset, vw: Float, vh: Float, m: Float) = Offset(h.x.coerceIn(m, vw - m), h.y.coerceIn(m, vh - m))
+private fun insetHandle(h: Offset, vw: Float, vh: Float, m: Float): Offset {
+    // The preview can be tiny (keyboard up): never build an empty range.
+    fun clamp(v: Float, size: Float) = if (size <= 2 * m) size / 2 else v.coerceIn(m, size - m)
+    return Offset(clamp(h.x, vw), clamp(h.y, vh))
+}
 
 private fun drawSelectionBox(ds: DrawScope, box: LayerBox, rotSnapped: Boolean, vw: Float, vh: Float) = with(ds) {
     val sw = 1.5.dp.toPx()

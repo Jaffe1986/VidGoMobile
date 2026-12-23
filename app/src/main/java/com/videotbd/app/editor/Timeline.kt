@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -235,9 +236,24 @@ fun Timeline(
         return Hit.Empty
     }
 
+    // Bring a newly selected clip's row into view (e.g. a clip just added below the visible rows).
+    var viewHeight by remember { mutableFloatStateOf(0f) }
+    androidx.compose.runtime.LaunchedEffect(selection, project.tracks.size) {
+        val id = (selection as? Selection.ClipSel)?.id ?: return@LaunchedEffect
+        if (viewHeight <= 0f) return@LaunchedEffect
+        val row = rows(project).firstOrNull { r -> r.kind == RowKind.TRACK && r.track?.clips?.any { it.id == id } == true } ?: return@LaunchedEffect
+        val visTop = mainTop + mainH + 10 * dp
+        val maxV = max(0f, contentHeight(project) - (viewHeight - visTop))
+        when {
+            row.bottom > viewHeight -> vScroll = (vScroll + row.bottom - viewHeight + 8 * dp).coerceIn(0f, maxV)
+            row.top < visTop -> vScroll = (vScroll - (visTop - row.top)).coerceIn(0f, maxV)
+        }
+    }
+
     Canvas(
         modifier
             .fillMaxSize()
+            .onSizeChanged { viewHeight = it.height.toFloat() }
             .pointerInput(Unit) {
                 val touchSlop = viewConfiguration.touchSlop
                 val longPress = viewConfiguration.longPressTimeoutMillis

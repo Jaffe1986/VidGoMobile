@@ -70,7 +70,7 @@ sealed interface Panel {
     data class Tts(val text: String = "") : Panel
 
     /** Panels that take most of the screen (the preview shrinks). */
-    val tall: Boolean get() = this is Captions || this is Transcript || this is Text
+    val tall: Boolean get() = this is Captions || this is Transcript || this is Text || this is Tts
 }
 
 /** Root toolbar sub-menus. */
@@ -346,7 +346,7 @@ class EditorViewModel(app: Application, val projectId: String) : AndroidViewMode
         persist(uris)
         val ctx = getApplication<Application>()
         return withContext(Dispatchers.IO) {
-            uris.mapNotNull { u -> safe("Import", null) { MediaProbe.probe(ctx, u) } }
+            uris.mapNotNull { u -> safe("Import", null) { com.videotbd.app.media.Probe.probe(ctx, u) } }
         }.also { if (it.size < uris.size) Errors.toast("${uris.size - it.size} item(s) couldn't be read") }
     }
 

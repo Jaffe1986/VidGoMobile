@@ -122,7 +122,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                         ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     } catch (_: SecurityException) {
                     }
-                    safe("Import", null) { MediaProbe.probe(ctx, u) }
+                    safe("Import", null) { com.videotbd.app.media.Probe.probe(ctx, u) }
                 }
             }
             importing.value = false
@@ -355,14 +355,16 @@ private fun MenuRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label
 
 @Composable
 fun RenameDialog(initial: String, onDismiss: () -> Unit, onRename: (String) -> Unit) {
-    var text by remember { mutableStateOf(initial) }
+    // Opens with the old name selected, so typing replaces it.
+    var field by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(initial, androidx.compose.ui.text.TextRange(0, initial.length))) }
+    val text = field.text
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Rename project") },
         text = {
             OutlinedTextField(
-                text, { text = it }, singleLine = true,
+                field, { field = it }, singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { if (text.isNotBlank()) onRename(text) }),
                 modifier = Modifier.focusRequester(focus),

@@ -161,7 +161,8 @@ fun ValueSlider(
             modifier = Modifier.weight(1f),
             colors = SliderDefaults.colors(
                 thumbColor = Palette.Text,
-                activeTrackColor = Palette.Accent,
+                // A range around zero (-1..1) has no "amount" to fill: the thumb alone shows the value.
+                activeTrackColor = if (range.start < 0f && range.endInclusive > 0f) Palette.Surface2 else Palette.Accent,
                 inactiveTrackColor = Palette.Surface2,
                 activeTickColor = Color.Transparent,
                 inactiveTickColor = Color.Transparent,

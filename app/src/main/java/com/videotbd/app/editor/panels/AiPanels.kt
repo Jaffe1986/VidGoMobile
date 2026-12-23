@@ -371,7 +371,15 @@ fun TtsPanel(vm: EditorViewModel, initial: String, close: () -> Unit) {
         voices = safe("Text to speech", emptyList()) { com.videotbd.vision.Tts.voices(ctx) }
         voiceId = voices?.firstOrNull { it.installed }?.id ?: voices?.firstOrNull()?.id
     }
-    PanelScaffold("Text to speech", close) {
+    val canAdd = text.isNotBlank() && voiceId != null
+    val add = { voices?.firstOrNull { it.id == voiceId }?.let { speak(vm, text.trim(), it, speed) }; Unit }
+    PanelScaffold("Text to speech", close, actions = {
+        // Always in view, even with the keyboard up.
+        Text(
+            "Add", color = if (canAdd) Palette.Accent else Palette.Border, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = canAdd) { add() }.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
+    }) {
         Scroll {
             OutlinedTextField(
                 text, { text = it }, placeholder = { Text("Type what to say", color = Palette.Muted) },
@@ -383,16 +391,44 @@ fun TtsPanel(vm: EditorViewModel, initial: String, close: () -> Unit) {
             when {
                 vs == null -> Text("Loading voices…", color = Palette.Muted, modifier = Modifier.padding(horizontal = 16.dp))
                 vs.isEmpty() -> Text("No voices available yet.", color = Palette.Muted, modifier = Modifier.padding(horizontal = 16.dp))
-                else -> PillRow {
-                    for (v in vs) Pill(v.name + (if (v.neural) " ✦" else "") + (if (!v.installed) " · ${formatBytes(v.sizeBytes)}" else ""), v.id == voiceId, { voiceId = v.id })
+                else -> {
+                    // Neural voices first (the best quality), then installed system voices, then the rest; filtered to the device language.
+                    val myLang = remember { java.util.Locale.getDefault().language }
+                    var onlyMine by remember { mutableStateOf(true) }
+                    val sorted = remember(vs, onlyMine) {
+                        vs.filter { !onlyMine || it.language.startsWith(myLang, ignoreCase = true) }
+                            .sortedWith(compareByDescending<com.videotbd.vision.Tts.Voice> { it.neural }.thenByDescending { it.installed }.thenBy { it.name })
+                    }
+                    PillRow {
+                        Pill("My language (${myLang.uppercase()})", onlyMine, { onlyMine = true })
+                        Pill("All languages", !onlyMine, { onlyMine = false })
+                    }
+                    androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth().height(200.dp).padding(horizontal = 12.dp)) {
+                        items(sorted.size) { i ->
+                            val v = sorted[i]
+                            val sel = v.id == voiceId
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(10.dp))
+                                    .background(if (sel) Palette.Accent.copy(alpha = 0.18f) else Palette.Surface1)
+                                    .clickable { voiceId = v.id }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(v.name, color = if (sel) Palette.Accent else Palette.Text, fontSize = 14.sp)
+                                    Text(v.language + if (v.neural) " · neural" else " · system", color = Palette.Muted, fontSize = 12.sp)
+                                }
+                                Text(
+                                    when { v.installed -> "Ready"; v.neural -> formatBytes(v.sizeBytes); else -> "Not installed" },
+                                    color = Palette.Muted, fontSize = 12.sp,
+                                )
+                            }
+                        }
+                    }
                 }
             }
             ValueSlider("Speed", speed, 0.5f..2f, { speed = it }, display = { "%.2fx".format(it) })
             Row(Modifier.padding(16.dp)) {
-                AccentButton("Add to timeline", enabled = text.isNotBlank() && voiceId != null, onClick = {
-                    val v = vs?.firstOrNull { it.id == voiceId } ?: return@AccentButton
-                    speak(vm, text.trim(), v, speed)
-                })
+                AccentButton("Add to timeline", enabled = canAdd, onClick = add)
             }
         }
     }
@@ -408,7 +444,10 @@ private fun speak(vm: EditorViewModel, text: String, voice: com.videotbd.vision.
             MediaProbe.probe(ctx, Uri.fromFile(f))?.copy(kind = MediaKind.AUDIO, name = "Speech: " + text.take(24))
         }) { r ->
             val m = r as? MediaItem
-            if (m == null) Errors.toast("Couldn't read the speech audio") else vm.addRecording(m, at)
+            if (m == null) Errors.toast("Couldn't read the speech audio") else {
+                vm.addRecording(m, at)
+                vm.openPanel(null) // show the new clip
+            }
         }
     }
     if (voice.installed) synth()

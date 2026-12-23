@@ -32,7 +32,9 @@ object MediaProbe {
 
     private fun probeImage(context: Context, uri: Uri, name: String): MediaItem? {
         val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, o) } ?: return null
+        // A bounds-only decode returns null by design: the size comes back in [o].
+        val stream = context.contentResolver.openInputStream(uri) ?: return null
+        stream.use { BitmapFactory.decodeStream(it, null, o) }
         if (o.outWidth <= 0) return null
         val rotation = try {
             context.contentResolver.openInputStream(uri)?.use { androidx.exifinterface.media.ExifInterface(it).rotationDegrees } ?: 0

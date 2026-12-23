@@ -22,6 +22,8 @@ import com.videotbd.engine.TransitionCatalog
 import com.videotbd.engine.overlay.CaptionRenderer
 import com.videotbd.engine.overlay.TextRenderer
 import com.videotbd.engine.video.ImageSource
+import com.videotbd.engine.video.ReverseVideoSource
+import com.videotbd.engine.video.VideoFrames
 import com.videotbd.engine.video.VideoSource
 import com.videotbd.vision.CutoutReader
 import com.videotbd.vision.StabilizeReader
@@ -76,10 +78,12 @@ class Compositor(private val context: Context) {
 
     private val dummyLut: Int
     private val dummyAlpha: Int
-    private val videos = HashMap<String, VideoSource>()
+    private val videos = HashMap<String, VideoFrames>()
     private val videoKeys = HashMap<String, String>()
     private val primed = HashSet<String>()
     private val images = HashMap<String, ImageSource>()
+    /** The canvas background picture (CanvasFill.IMAGE), by uri. */
+    private var fillImage: Pair<String, ImageSource?>? = null
     private val luts = HashMap<String, Int>()
     private val textures = LinkedHashMap<String, Tex>(16, 0.75f, true)
     private val cutouts = HashMap<String, CutoutReader?>()
@@ -256,7 +260,7 @@ class Compositor(private val context: Context) {
         while (iter.hasNext()) {
             val (id, src) = iter.next()
             val c = keep[id]
-            if (c == null || videoKeys[id] != c.mediaId) {
+            if (c == null || videoKeys[id] != sourceKey(c)) {
                 src.release()
                 iter.remove()
                 videoKeys.remove(id)
@@ -267,8 +271,10 @@ class Compositor(private val context: Context) {
             if (videos.containsKey(c.id)) continue
             val m = project.mediaById(c.mediaId) ?: continue
             try {
-                videos[c.id] = VideoSource(context, m, frameHandler)
-                videoKeys[c.id] = m.id
+                // Reversed clips play from a cache of decoded frames instead of seeking for every frame.
+                videos[c.id] = if (c.reversed && !c.freeze) ReverseVideoSource(context, m, frameHandler, max(width, height))
+                else VideoSource(context, m, frameHandler)
+                videoKeys[c.id] = sourceKey(c)
             } catch (e: Exception) {
                 android.util.Log.w("Compositor", "can't open ${m.uri}: $e")
             }
@@ -281,6 +287,22 @@ class Compositor(private val context: Context) {
             }
         }
     }
+
+    private fun fillImageSource(uri: String): ImageSource? {
+        if (uri.isEmpty()) return null
+        fillImage?.let { (u, src) -> if (u == uri) return src; src?.release() }
+        val src = try {
+            val probed = com.videotbd.engine.MediaProbe.probe(context, android.net.Uri.parse(uri))
+            probed?.let { ImageSource(context, it, max(width, height)) }
+        } catch (e: Exception) {
+            android.util.Log.w("Compositor", "can't open background image $uri: $e")
+            null
+        }
+        fillImage = uri to src
+        return src
+    }
+
+    private fun sourceKey(c: Clip) = "${c.mediaId}|${c.reversed && !c.freeze}"
 
     private fun image(mediaId: String): ImageSource? {
         images[mediaId]?.let { return it }
@@ -399,7 +421,12 @@ class Compositor(private val context: Context) {
                 val rot = ((m.rotation % 360) + 360) % 360
                 val (w, h) = if (rot == 90 || rot == 270) m.height to m.width else m.width to m.height
                 val hdr = if (m.hdr.isEmpty() || v.decoderToneMaps) 0 else if (m.hdr == "hlg") 1 else 2
-                Source(v.texture, true, w.toFloat(), h.toFloat(), rot, v.texMatrix, hdr)
+                when (v) {
+                    // Cached reverse frames are upright 2D textures already.
+                    is ReverseVideoSource -> if (v.texture == 0) null else Source(v.texture, false, w.toFloat(), h.toFloat(), 0, null, hdr)
+                    is VideoSource -> Source(v.texture, true, w.toFloat(), h.toFloat(), rot, v.texMatrix, hdr)
+                    else -> null
+                }
             }
             ClipKind.IMAGE, ClipKind.STICKER -> {
                 val img = image(c.mediaId ?: return null) ?: return null
@@ -640,7 +667,13 @@ class Compositor(private val context: Context) {
                 }
                 fullscreen(progCopy, base) { bindTex(0, GLES30.GL_TEXTURE_2D, a.texture); progCopy.i("u_tex", 0) }
             }
-            CanvasFill.IMAGE -> base.clear(0f, 0f, 0f, 1f) // (background image: drawn like a covering photo)
+            CanvasFill.IMAGE -> {
+                base.clear(0f, 0f, 0f, 1f)
+                val img = fillImageSource(canvas.fillImageUri) ?: return
+                // Cover the canvas, centred.
+                val k = max(width.toFloat() / img.width, height.toFloat() / img.height)
+                drawTexturePx(Tex(img.texture, img.width, img.height), (width - img.width * k) / 2f, (height - img.height * k) / 2f, 1f, k, alignCorner = true)
+            }
             CanvasFill.BLACK -> base.clear(0f, 0f, 0f, 1f)
         }
     }
@@ -742,13 +775,16 @@ class Compositor(private val context: Context) {
         drawTexturePx(tex, x, y, opacity, scale)
     }
 
-    private fun drawTexturePx(tex: Tex, x: Float, y: Float, opacity: Float = 1f, scale: Float = 1f) {
+    private fun drawTexturePx(tex: Tex, x: Float, y: Float, opacity: Float = 1f, scale: Float = 1f, alignCorner: Boolean = false) {
         val p = progLayer2d
         baseA!!.bind()
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
         p.use()
-        p.m4("u_mvp", mvp(x + tex.w / 2f, y + tex.h / 2f, tex.w * scale, tex.h * scale, 0f))
+        // (x, y) is the top-left of the unscaled image (scaled about its centre), or of the scaled one with alignCorner.
+        val cx = if (alignCorner) x + tex.w * scale / 2f else x + tex.w / 2f
+        val cy = if (alignCorner) y + tex.h * scale / 2f else y + tex.h / 2f
+        p.m4("u_mvp", mvp(cx, cy, tex.w * scale, tex.h * scale, 0f))
         p.m4("u_texMat", FloatArray(16).also { Matrix.setIdentityM(it, 0) })
         bindTex(0, GLES30.GL_TEXTURE_2D, tex.id)
         p.i("u_tex", 0)
@@ -819,6 +855,8 @@ class Compositor(private val context: Context) {
         videos.clear()
         images.values.forEach { it.release() }
         images.clear()
+        fillImage?.second?.release()
+        fillImage = null
         clearTextures()
         maskTextures.values.forEach { Gl.deleteTexture(it.id) }
         maskTextures.clear()

@@ -112,6 +112,64 @@ class CompositorTest {
         c.project = project(color(blue, 0, sec), overlays = listOf(Clip(kind = ClipKind.TEXT, startUs = 0, durationUs = sec, text = TextStyle(text = "████", shadow = false))))
         c.render(500_000)
         assertRgb(intArrayOf(255, 255, 255), pixel(c, 0.5f, 0.5f), 20)
+        // With the (default) shadow and a stroke the fill must stay crisp: solid white inside the glyph.
+        c.project = project(color(blue, 0, sec), overlays = listOf(Clip(kind = ClipKind.TEXT, startUs = 0, durationUs = sec, text = TextStyle(text = "████", shadow = true, stroke = true, glow = true))))
+        c.render(500_000)
+        assertRgb(intArrayOf(255, 255, 255), pixel(c, 0.5f, 0.5f), 6)
+    }
+
+    @Test
+    fun reversedClipPlaysBackwardsFromTheCache() {
+        // Source: red 1 s, dissolve 0.5 s, blue 1 s (1.5 s at 30 fps, a sync frame every second).
+        val p = project(color(red, 0, sec), color(blue, 0, sec, Transition("dissolve", 500_000)), canvas = Canvas(720, 1280, fill = CanvasFill.BLACK))
+        val out = File(ctx.cacheDir, "reverse-src.mp4")
+        assertTrue(Exporter(ctx).export(p, ExportSettings(resolution = 720, fps = 30), out) { true }.ok)
+        val media = MediaItem(id = "m", uri = Uri.fromFile(out).toString(), kind = MediaKind.VIDEO, durationUs = 1_500_000, width = 720, height = 1280, frameRate = 30.0)
+        var back = TimelineEdit.addToMain(Project(canvas = Canvas(360, 640, fill = CanvasFill.BLACK)), listOf(media))
+        back = TimelineEdit.setReversed(back, back.main.clips[0].id, true)
+        withGl { c ->
+            c.setSize(360, 640)
+            c.project = back
+            // Reversed: the start of the clip shows the end of the source (blue), the end shows red.
+            c.render(100_000); assertRgb(intArrayOf(0, 0, 255), pixel(c, 0.5f, 0.5f), 24)
+            c.render(1_400_000); assertRgb(intArrayOf(255, 0, 0), pixel(c, 0.5f, 0.5f), 24)
+            // Playing it through frame by frame must be faster than real time (no seek per frame).
+            c.render(0)
+            val s = System.nanoTime()
+            var t = 0L
+            while (t < 1_500_000) { c.render(t); t += 33_333 }
+            android.opengl.GLES30.glFinish()
+            val seconds = (System.nanoTime() - s) / 1e9
+            Log.i("CompositorTest", "reversed 1.5 s clip rendered in ${"%.2f".format(seconds)} s")
+            assertTrue("reverse playback too slow: $seconds s", seconds < 1.5)
+            // Midway through the dissolve (source 0.75 s) shows the mix.
+            c.render(750_000); assertRgb(intArrayOf(128, 0, 128), pixel(c, 0.5f, 0.5f), 30)
+        }
+    }
+
+    @Test
+    fun imagesProbeAndFillTheCanvas() {
+        // A 200x100 picture: left half red, right half blue.
+        val bmp = android.graphics.Bitmap.createBitmap(200, 100, android.graphics.Bitmap.Config.ARGB_8888)
+        android.graphics.Canvas(bmp).apply {
+            drawColor(red)
+            drawRect(100f, 0f, 200f, 100f, android.graphics.Paint().apply { color = blue })
+        }
+        val f = File(ctx.cacheDir, "fill.png")
+        f.outputStream().use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        val m = com.videotbd.engine.MediaProbe.probe(ctx, Uri.fromFile(f))
+        assertTrue("probe failed", m != null)
+        assertEquals(MediaKind.IMAGE, m!!.kind)
+        assertEquals(200, m.width); assertEquals(100, m.height)
+        // As the canvas background (cover): a 9:16 canvas shows the middle of the picture, red left of centre, blue right.
+        withGl { c ->
+            c.setSize(360, 640)
+            c.project = Project(canvas = Canvas(360, 640, fill = CanvasFill.IMAGE, fillImageUri = Uri.fromFile(f).toString()),
+                tracks = listOf(Track(kind = TrackKind.MAIN, clips = listOf(color(0x00000000, 0, sec)))))
+            c.render(100_000)
+            assertRgb(intArrayOf(255, 0, 0), pixel(c, 0.3f, 0.5f)); assertRgb(intArrayOf(0, 0, 255), pixel(c, 0.7f, 0.5f))
+            assertRgb(intArrayOf(255, 0, 0), pixel(c, 0.3f, 0.02f)); assertRgb(intArrayOf(0, 0, 255), pixel(c, 0.7f, 0.98f))
+        }
     }
 
     @Test

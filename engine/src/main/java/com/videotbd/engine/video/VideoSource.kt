@@ -18,13 +18,13 @@ import com.videotbd.engine.gl.Gl
  * and decodes forward. Frames earlier than the target are dropped and a frame later than it is held for
  * the next call, so the texture always shows the frame at the target time.
  */
-class VideoSource(context: Context, val media: MediaItem, frameHandler: Handler) {
+class VideoSource(context: Context, override val media: MediaItem, frameHandler: Handler) : VideoFrames {
     val texture: Int = Gl.textureOes()
     val texMatrix = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
     /** True when the decoder tone-maps HDR itself; otherwise the shader does. */
-    var decoderToneMaps = false
+    override var decoderToneMaps = false
         private set
-    var currentPtsUs = -1L
+    override var currentPtsUs = -1L
         private set
 
     private val lock = Object()
@@ -110,7 +110,7 @@ class VideoSource(context: Context, val media: MediaItem, frameHandler: Handler)
     }
 
     /** Makes the texture show the frame at [targetUs] (source time). Returns true if the texture changed. */
-    fun frameAt(targetUs: Long): Boolean {
+    override fun frameAt(targetUs: Long): Boolean {
         val tol = frameUs / 2
         val target = targetUs.coerceIn(0, maxOf(0, media.durationUs - 1))
         if (currentPtsUs >= 0 && (target < currentPtsUs - tol || target > currentPtsUs + 1_500_000)) seek(target)
@@ -152,7 +152,7 @@ class VideoSource(context: Context, val media: MediaItem, frameHandler: Handler)
         }
     }
 
-    fun release() {
+    override fun release() {
         try { codec.stop() } catch (_: Exception) {}
         codec.release()
         extractor.release()

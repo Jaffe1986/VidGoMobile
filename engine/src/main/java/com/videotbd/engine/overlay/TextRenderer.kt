@@ -80,11 +80,13 @@ class TextRenderer(private val context: Context) {
             for (i in 0 until layout.lineCount) { left = minOf(left, layout.getLineLeft(i)); right = max(right, layout.getLineRight(i)) }
             canvas.drawRoundRect(RectF(left - pad, -pad * 0.6f, right + pad, layout.height + pad * 0.6f), pad / 3 + fontPx * 0.1f, pad / 3 + fontPx * 0.1f, box)
         }
+        // StaticLayout draws with its own paint (the one given to it), so each pass swaps that paint's whole state
+        // in and back out. Restoring only the colour left the shadow's blur on it, blurring the fill.
+        val pristine = TextPaint(layout.paint)
         fun drawWith(p: TextPaint) {
-            val old = layout.paint.color
             layout.paint.set(p)
             layout.draw(canvas)
-            layout.paint.color = old
+            layout.paint.set(pristine)
         }
         if (style.shadow) {
             val a = Math.toRadians(style.shadowAngle.toDouble())
