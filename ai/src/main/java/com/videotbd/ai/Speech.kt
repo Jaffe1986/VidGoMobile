@@ -143,6 +143,9 @@ internal object Transcription {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** Whisper's non-speech annotations, e.g. "[Music]", "(wind blowing)", "*laughs*". */
+    private val NON_SPEECH = Regex("^[\\[(*].*[\\])*]\\W*$")
+
     fun parse(text: String): WhisperResult = json.decodeFromString(WhisperResult.serializer(), text)
 
     /**
@@ -153,7 +156,8 @@ internal object Transcription {
         val start = (offsetSec + s.start).coerceIn(0.0, rangeSec)
         val end = (offsetSec + s.end).coerceIn(start, rangeSec)
         val text = s.text.trim()
-        if (text.isEmpty()) return@mapNotNull null
+        // Non-speech output ("[", "(music)", "...") has no words in it: not a caption.
+        if (text.none { it.isLetterOrDigit() } || NON_SPEECH.matches(text)) return@mapNotNull null
         val rangeUs = (rangeSec * 1e6).roundToLong()
         val words = s.words.filter { it.text.isNotBlank() }.map { w ->
             val ws = ((offsetSec + w.start) * 1e6).roundToLong().coerceIn(0, rangeUs)
@@ -202,7 +206,7 @@ internal object Transcription {
                     samples += x.size
                 }
                 Resampler(1, AudioMixer.RATE, RATE).use { rs ->
-                    Mixdown.render(context, project, fromUs, toUs, progress.sub(0f, 0.15f)) { stereo, frames ->
+                    Mixdown.render(context, project, fromUs, toUs, progress.sub(0f, 0.15f), clean = false) { stereo, frames ->
                         write(rs.process(Mixdown.toMono(stereo, frames)))
                     }
                     write(rs.flush())

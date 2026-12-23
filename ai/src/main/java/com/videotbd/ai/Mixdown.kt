@@ -9,12 +9,17 @@ internal object Mixdown {
     /** 100 ms blocks: whole microseconds at 48 kHz, so every block start is exact and the mixer stays gapless. */
     private const val BLOCK = 4_800
 
-    /** Renders [fromUs, toUs) as interleaved stereo 48 kHz to [sink] (frames = size / 2) in 100 ms blocks. */
-    fun render(context: Context, project: Project, fromUs: Long, toUs: Long, progress: Progress?, sink: (FloatArray, Int) -> Unit) {
+    /**
+     * Renders [fromUs, toUs) as interleaved stereo 48 kHz to [sink] (frames = size / 2) in 100 ms blocks.
+     * [clean] false skips Clean audio: speech recognition hears more (quiet or distant voices) from the
+     * original sound, and the noise remover's artefacts make whisper invent text.
+     */
+    fun render(context: Context, project: Project, fromUs: Long, toUs: Long, progress: Progress?, clean: Boolean = true, sink: (FloatArray, Int) -> Unit) {
         val total = (toUs - fromUs) * AudioMixer.RATE / 1_000_000
         if (total <= 0) return
         AudioMixer(context).use { mixer ->
             mixer.setProject(project)
+            mixer.cleanBypass = !clean
             val buf = FloatArray(BLOCK * AudioMixer.CHANNELS)
             var done = 0L
             while (done < total) {

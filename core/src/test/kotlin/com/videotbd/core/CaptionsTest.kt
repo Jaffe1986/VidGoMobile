@@ -175,4 +175,17 @@ class CaptionsTest {
         assertEquals(21..23, Captions.highlightRange(text, words, 2))
         assertEquals(12..15, Captions.highlightRange(text, words, 1))
     }
+
+    @Test
+    fun collapsedWordsAreSpreadOutNotRushed() {
+        // From the user's project: six words aligned to the caption's last instant.
+        val words = listOf(w("goats", 46.84, 47.84), w("oh", 52.14, 52.48), w("did", 52.48, 52.62)) +
+            listOf("mommy", "not", "give", "you", "treats", "and").map { w(it, 52.62, 52.62) }
+        val n = Captions.normalizeWords(words, s(44.48), s(52.62))
+        val run = n.drop(3)
+        // They take real time each (at least ~60 ms), in order, all inside the caption.
+        assertTrue(run.zipWithNext().all { (a, b) -> b.startUs - a.startUs >= 60_000 })
+        assertTrue(run.last().startUs < s(52.62))
+        assertTrue(n.zipWithNext().all { (a, b) -> b.startUs > a.startUs })
+    }
 }

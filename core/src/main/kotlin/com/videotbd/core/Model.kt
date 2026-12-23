@@ -274,7 +274,14 @@ data class Canvas(
 }
 
 @Serializable
-data class Word(val text: String, val startUs: Long, val endUs: Long, val probability: Float = 1f)
+data class Word(
+    val text: String,
+    val startUs: Long,
+    val endUs: Long,
+    val probability: Float = 1f,
+    /** Set by hand in the word timing editor: kept exactly, never moved by automatic corrections. */
+    val manual: Boolean = false,
+)
 
 @Serializable
 data class Caption(
@@ -305,6 +312,8 @@ data class CaptionStyle(
     val outline: Boolean = false,
     val uppercase: Boolean = false,
     val animation: String = "",
+    /** Karaoke highlight lead: a word lights up this many milliseconds before its spoken start (and end). */
+    val highlightLeadMs: Int = 200,
 )
 
 @Serializable

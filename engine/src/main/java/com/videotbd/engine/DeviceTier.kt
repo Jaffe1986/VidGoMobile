@@ -47,8 +47,9 @@ object DeviceTier {
     fun profileFor(tier: Tier): Profile = when (tier) {
         Tier.LOW -> Profile(tier, previewLongSide = 960, maxDecoders = 3, whisperModel = "tiny", exportShortSide = 720, allow4kExport = false)
         Tier.MID -> Profile(tier, previewLongSide = 1280, maxDecoders = 4, whisperModel = "base", exportShortSide = 1080, allow4kExport = false)
-        // "base" even here: "small" is 190 MB and several times slower for a modest gain on phone audio.
-        Tier.HIGH -> Profile(tier, previewLongSide = 1920, maxDecoders = 6, whisperModel = "base", exportShortSide = 1080, allow4kExport = true)
+        // "small" on fast phones: it hears quiet and distant voices that "base" misses (a second speaker in the
+        // user's test video), at about 2-3x real time on a flagship.
+        Tier.HIGH -> Profile(tier, previewLongSide = 1920, maxDecoders = 6, whisperModel = "small", exportShortSide = 1080, allow4kExport = true)
     }
 
     /** Pins the tier (tests, or a debug setting); null = detect. */

@@ -182,7 +182,7 @@ object Captions {
         // Whisper's alignment often puts a phrase's last word on the very end of the segment (where the caption
         // ends) instead of where it is spoken. That word would get no time at all: place it one typical word
         // gap after the previous word instead.
-        if (n >= 2 && ws.last().startUs >= end - minOf(50_000L, (end - start) / 20)) {
+        if (n >= 2 && !ws.last().manual && ws.last().startUs >= end - minOf(50_000L, (end - start) / 20)) {
             val gaps = ws.dropLast(1).zipWithNext { a, b -> b.startUs - a.startUs }.filter { it in 1..1_000_000 }.sorted()
             val typical = (gaps.getOrNull(gaps.size / 2) ?: 300_000L).coerceIn(150_000L, 400_000L)
             ws = ws.dropLast(1) + ws.last().copy(startUs = ws[n - 2].startUs + typical)
@@ -191,15 +191,92 @@ object Captions {
         // A small gap between words (fast speech keeps its rhythm) and a real turn for the last word.
         val gap = minOf(60_000L, span / (2L * n)).coerceAtLeast(1)
         val lastTurn = minOf(250_000L, span / (2L * n)).coerceAtLeast(1)
+        // Runs of words aligned to the same instant (an alignment failure) are spread out from that instant to the
+        // next word, or the caption end, in proportion to their length, instead of all lighting at once.
+        ws = spreadCollapsed(ws, start, end)
         val starts = LongArray(n)
         for ((i, w) in ws.withIndex()) { // spoken order = text order: never reorder
             // Not before the previous word (plus a gap), and early enough to leave room for the words after it.
             val lo = if (i == 0) start else starts[i - 1] + gap
             val hi = maxOf(lo, end - lastTurn - gap * (n - 1 - i))
-            starts[i] = w.startUs.coerceIn(lo, hi).coerceAtMost(end - 1)
+            // A word timed by hand is kept where it was put (only clamped into the caption).
+            starts[i] = if (w.manual) w.startUs.coerceIn(start, end - 1) else w.startUs.coerceIn(lo, hi).coerceAtMost(end - 1)
         }
-        return ws.mapIndexed { i, w -> w.copy(startUs = starts[i], endUs = if (i + 1 < n) starts[i + 1] else end) }
+        return ws.mapIndexed { i, w ->
+            val next = if (i + 1 < n) starts[i + 1] else end
+            // An explicit end inside the gap is kept (a pause with no highlight); otherwise it runs to the next word.
+            val e = if (w.manual && w.endUs > starts[i] && w.endUs <= next) w.endUs else next
+            w.copy(startUs = starts[i], endUs = e)
+        }
     }
+
+    private fun spreadCollapsed(ws: List<Word>, captionStart: Long, end: Long): List<Word> {
+        val out = ws.toMutableList()
+        val span = end - captionStart
+        val same = minOf(20_000L, span / 50) // "the same instant"
+        val minWord = minOf(120_000L, span / (2L * ws.size).coerceAtLeast(1))
+        var i = 0
+        while (i < out.size) {
+            var j = i + 1
+            while (j < out.size && !out[j].manual && kotlin.math.abs(out[j].startUs - out[i].startUs) <= same) j++
+            if (j - i >= 2 && !out[i].manual) {
+                val from = out[i].startUs
+                // The next word that wasn't collapsed, else the caption end; with no room, back into the gap before.
+                var to = if (j < out.size) out[j].startUs else end
+                var start = from
+                val need = (j - i) * minWord
+                if (to - start < need) {
+                    val prevStart = if (i > 0) out[i - 1].startUs + minWord else start
+                    start = maxOf(prevStart, to - need).coerceAtMost(from)
+                    if (to - start < need) to = start + need
+                }
+                val weights = (i until j).map { out[it].text.length + 1.0 }
+                val total = weights.sum()
+                var t = start.toDouble()
+                for (k in i until j) {
+                    val d = (to - start) * weights[k - i] / total
+                    out[k] = out[k].copy(startUs = t.toLong(), endUs = (t + d).toLong())
+                    t += d
+                }
+            }
+            i = j
+        }
+        return out
+    }
+
+    /**
+     * The word to highlight at timeline time [t] (normalized words), lighting up [leadUs] early; -1 between
+     * words that have a pause set by hand, and before the first word.
+     */
+    fun activeWord(words: List<Word>, t: Long, leadUs: Long): Int {
+        val i = words.indexOfLast { it.startUs - leadUs <= t }
+        if (i < 0) return -1
+        return if (t < words[i].endUs - leadUs || i == words.size - 1) i else if (words[i].manual) -1 else i
+    }
+
+    /**
+     * Sets word [index] of caption [id] by hand (the word timing editor): [startUs, endUs) kept inside the caption
+     * and in order with its neighbours (a neighbour it overlaps is shortened), marked manual so automatic
+     * corrections leave it alone.
+     */
+    fun setWordTiming(list: List<Caption>, id: String, index: Int, startUs: Long, endUs: Long): List<Caption> = list.map { c ->
+        if (c.id != id || index !in c.words.indices) c else {
+            val ws = normalizeWords(c.words, c.startUs, c.endUs).toMutableList()
+            val minLen = 40_000L
+            val lo = if (index > 0) ws[index - 1].startUs + minLen else c.startUs
+            val hi = if (index + 1 < ws.size) ws[index + 1].endUs - minLen else c.endUs
+            val s0 = startUs.coerceIn(lo, maxOf(lo, hi - minLen))
+            val e0 = endUs.coerceIn(s0 + minLen, maxOf(s0 + minLen, hi))
+            ws[index] = ws[index].copy(startUs = s0, endUs = e0, manual = true)
+            if (index > 0 && ws[index - 1].endUs > s0) ws[index - 1] = ws[index - 1].copy(endUs = s0)
+            if (index + 1 < ws.size && ws[index + 1].startUs < e0) ws[index + 1] = ws[index + 1].copy(startUs = e0, manual = true)
+            c.copy(words = ws)
+        }
+    }
+
+    /** Forgets hand-set timing for a caption's words (back to the automatic timing). */
+    fun resetWordTiming(list: List<Caption>, id: String): List<Caption> =
+        list.map { c -> if (c.id != id) c else c.copy(words = c.words.map { it.copy(manual = false) }) }
 
     /**
      * The characters of [text] to highlight for word [index]: by position when the text has as many words as

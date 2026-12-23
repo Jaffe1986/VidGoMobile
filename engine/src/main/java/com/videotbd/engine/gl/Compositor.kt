@@ -128,10 +128,6 @@ class Compositor(private val context: Context) {
 
     private class Tex(val id: Int, val w: Int, val h: Int)
 
-    private companion object {
-        /** Karaoke highlight lead: a word lights up this much before its spoken start. */
-        const val HIGHLIGHT_LEAD_US = 80_000L
-    }
 
     private class Prog(val id: Int) {
         private val locs = HashMap<String, Int>()
@@ -779,13 +775,14 @@ class Compositor(private val context: Context) {
         val c = raw.copy(words = Captions.normalizeWords(raw.words, raw.startUs, raw.endUs))
         val style = project.captionStyle
         // Highlight a touch early, as karaoke does, so it feels in time with the voice.
-        val active = if (style.wordHighlight) c.words.indexOfLast { it.startUs - HIGHLIGHT_LEAD_US <= t } else -1
+        val leadUs = style.highlightLeadMs * 1000L
+        val active = if (style.wordHighlight) Captions.activeWord(c.words, t, leadUs) else -1
         val local = t - c.startUs
         val left = c.endUs - t
         val text = if (style.uppercase) c.text.uppercase() else c.text
         // Typewriter: words appear as they are spoken (or evenly over 70 % of the caption without word times).
         val visible = if (style.animation != "typewriter") Int.MAX_VALUE else {
-            val spoken = c.words.count { it.startUs - HIGHLIGHT_LEAD_US <= t }
+            val spoken = c.words.count { it.startUs - leadUs <= t }
             if (c.words.isNotEmpty()) {
                 // Up to the end of the last word spoken so far (by position, like the highlight).
                 if (spoken <= 0) 0 else Captions.highlightRange(text, c.words, spoken - 1)?.let { it.last + 1 } ?: text.length
