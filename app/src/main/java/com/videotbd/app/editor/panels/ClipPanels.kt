@@ -390,7 +390,7 @@ private fun TransformRow(label: String, value: Float, range: ClosedFloatingPoint
             value = value.coerceIn(range.start, range.endInclusive), onValueChange = onChange, onValueChangeFinished = onDone, valueRange = range,
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp).semantics {
                 contentDescription = label
-                stateDescription = (if (unit == "°") "%.1f degrees" else "%.1f$unit").format(value) + if (animated) ", keyframed" else ""
+                stateDescription = "%.1f".format(value) + (if (unit == "°") " degrees" else unit) + if (animated) ", keyframed" else ""
             },
             colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Palette.Text, activeTrackColor = Palette.Accent, inactiveTrackColor = Palette.Surface2),
         )

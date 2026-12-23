@@ -366,14 +366,18 @@ private fun TransportRow(vm: EditorViewModel, p: Project, fullscreen: Boolean) {
     ) {
         Text(
             "${formatTime(playhead)} / ${formatTime(p.durationUs)}",
-            color = Palette.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+            // May wrap after the slash at large font sizes rather than clip.
+            color = Palette.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 2,
             modifier = Modifier.weight(1f).padding(start = 8.dp).playheadSemantics(vm, playhead, p.durationUs),
             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         )
         Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { vm.togglePlay() }, contentAlignment = Alignment.Center) {
             Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pause" else "Play", tint = Palette.Text, modifier = Modifier.size(32.dp))
         }
-        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+        // Full screen has room to keep Play centred.
+        if (fullscreen) Spacer(Modifier.weight(1f))
+        // Not weighted: the four buttons keep their 48 dp on a narrow phone (the time readout gives way).
+        Row(Modifier.padding(start = 4.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
             if (!fullscreen) {
                 IconButton(onClick = { vm.undo() }, enabled = canUndo) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo", tint = if (canUndo) Palette.Text else Palette.Border) }
                 IconButton(onClick = { vm.redo() }, enabled = canRedo) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo", tint = if (canRedo) Palette.Text else Palette.Border) }

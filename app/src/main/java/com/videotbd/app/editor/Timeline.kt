@@ -10,6 +10,11 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.ScrollAxisRange
+import androidx.compose.ui.semantics.horizontalScrollAxisRange
+import androidx.compose.ui.semantics.scrollBy
+import androidx.compose.ui.semantics.verticalScrollAxisRange
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -269,7 +274,25 @@ fun Timeline(
     }
 
     var viewWidth by remember { mutableFloatStateOf(0f) }
-    Box(modifier.semantics { isTraversalGroup = true }) {
+    Box(
+        modifier.clipToBounds().semantics {
+            isTraversalGroup = true
+            // Scrolling the timeline seeks (as dragging it does), so TalkBack can reach clips off screen.
+            horizontalScrollAxisRange = ScrollAxisRange(
+                value = { playheadState.value * pxPerUs },
+                maxValue = { projectState.value.durationUs * pxPerUs },
+            )
+            verticalScrollAxisRange = ScrollAxisRange(
+                value = { vScroll },
+                maxValue = { max(0f, contentHeight(projectState.value) - (viewHeight - mainTop - mainH - 10 * dp)) },
+            )
+            scrollBy { x, y ->
+                if (x != 0f) { vm.pause(); vm.seek(playheadState.value + (x / pxPerUs).toLong(), true) }
+                if (y != 0f) vScroll = (vScroll + y).coerceIn(0f, max(0f, contentHeight(projectState.value) - (viewHeight - mainTop - mainH - 10 * dp)))
+                true
+            }
+        },
+    ) {
         Canvas(
             Modifier
                 .fillMaxSize()
@@ -648,9 +671,9 @@ fun Timeline(
 
         // ---- accessibility: invisible nodes over the canvas ----------------------------------------------
         // Each clip, caption, junction and keyframe gets a node where it is drawn, so TalkBack can find it by
-        // touch and step through it in order. Off-screen items are squeezed into a 16 dp gutter at each edge
-        // (and rows scrolled out of view into the top or bottom of the row area), never overlapping, so every
-        // item stays reachable. Positions are read in the layout phase: playback doesn't recompose this.
+        // touch and step through it in order. Items off screen have no visible node: the timeline is a
+        // scrollable container (below), so TalkBack scrolls it (seeking) to reach them, as in a list.
+        // Positions are read in the layout phase: playback doesn't recompose this.
         val a11yRects = remember(dp) {
             derivedStateOf {
                 val p = projectState.value
@@ -660,75 +683,54 @@ fun Timeline(
                 if (w <= 0f || h <= 0f) return@derivedStateOf out
                 val ref = playheadState.value
                 val cx = w / 2
-                val g = 16 * dp
-                val wi = w.roundToInt()
-                fun fx(x: Float) = when {
-                    x < g -> g * w / (w + (g - x))
-                    x > w - g -> w - g * w / (w + (x - (w - g)))
-                    else -> x
-                }
-                val areaTop = mainTop + mainH + 4 * dp
-                val gv = 6 * dp
-                fun fy(y: Float) = when {
-                    y < areaTop + gv -> areaTop + gv * h / (h + (areaTop + gv - y))
-                    y > h - gv -> h - gv * h / (h + (y - (h - gv)))
-                    else -> y
-                }
                 fun xOf(t: Long) = cx + (t - ref) * pxPerUs
-                fun placeRow(keys: List<String>, spans: List<Pair<Float, Float>>, top: Int, bottom: Int) {
-                    var prevR = 0
-                    for (i in keys.indices) {
-                        val l = max(fx(spans[i].first).roundToInt(), prevR)
-                        val r = max(fx(spans[i].second).roundToInt(), l + 1)
-                        prevR = r
-                        if (l < wi) out[keys[i]] = IntRect(l, top, min(r, wi), max(bottom, top + 1))
-                    }
+                // Rows under the main track scroll and are clipped below it.
+                val areaTop = mainTop + mainH + 4 * dp
+                fun put(key: String, l: Float, t: Float, r: Float, b: Float, clipTop: Float = 0f) {
+                    val l2 = max(l, 0f)
+                    val r2 = min(r, w)
+                    val t2 = max(t, clipTop)
+                    val b2 = min(b, h)
+                    if (r2 - l2 >= 1f && b2 - t2 >= 1f) out[key] = IntRect(l2.roundToInt(), t2.roundToInt(), r2.roundToInt(), b2.roundToInt())
                 }
                 val rs = rows(p)
                 for (row in rs) {
                     when (row.kind) {
                         RowKind.MAIN -> {
                             val clips = p.main.clips
-                            val top = row.top.roundToInt()
-                            val bottom = row.bottom.roundToInt()
-                            placeRow(clips.map { it.id }, clips.indices.map { i -> mainVis(p, i).let { (s, e) -> xOf(s) to xOf(e) } }, top, bottom)
+                            for (i in clips.indices) mainVis(p, i).let { (s, e) -> put(clips[i].id, xOf(s), row.top, xOf(e), row.bottom) }
                             // Junctions in the middle band, so they never hide a whole clip.
                             for (i in 1 until clips.size) {
                                 val jx = xOf(mainVis(p, i).first)
-                                if (jx < g || jx > w - g) continue
-                                out["j:" + clips[i].id] = IntRect((jx - 14 * dp).roundToInt(), (row.centerY - 12 * dp).roundToInt(), (jx + 14 * dp).roundToInt(), (row.centerY + 12 * dp).roundToInt())
+                                put("j:" + clips[i].id, jx - 14 * dp, row.centerY - 12 * dp, jx + 14 * dp, row.centerY + 12 * dp)
                             }
                             val endX = xOf(clips.lastOrNull()?.endUs ?: 0)
-                            out["plus"] = if (endX + 54 * dp <= w) IntRect((endX + 14 * dp).roundToInt(), (row.centerY - 20 * dp).roundToInt(), (endX + 54 * dp).roundToInt(), (row.centerY + 20 * dp).roundToInt())
-                            else IntRect((w - g).roundToInt(), top, wi, top + (10 * dp).roundToInt())
+                            put("plus", endX + 14 * dp, row.centerY - 20 * dp, endX + 54 * dp, row.centerY + 20 * dp)
                         }
-                        RowKind.TRACK -> {
-                            val clips = row.track!!.clips.sortedBy { it.startUs }
-                            placeRow(clips.map { it.id }, clips.map { xOf(it.startUs) to xOf(it.endUs) }, fy(row.top).roundToInt(), fy(row.bottom).roundToInt())
-                        }
-                        RowKind.CAPTIONS -> placeRow(p.captions.map { "c:" + it.id }, p.captions.map { xOf(it.startUs) to xOf(it.endUs) }, fy(row.top).roundToInt(), fy(row.bottom).roundToInt())
-                        RowKind.ADD_AUDIO -> out["addAudio"] = IntRect(fx(xOf(0)).roundToInt().coerceIn(0, wi - 1), fy(row.top).roundToInt(), wi, max(fy(row.bottom).roundToInt(), fy(row.top).roundToInt() + 1))
+                        RowKind.TRACK -> for (c in row.track!!.clips) put(c.id, xOf(c.startUs), row.top, xOf(c.endUs), row.bottom, areaTop)
+                        RowKind.CAPTIONS -> for (c in p.captions) put("c:" + c.id, xOf(c.startUs), row.top, xOf(c.endUs), row.bottom, areaTop)
+                        RowKind.ADD_AUDIO -> put("addAudio", xOf(0), row.top, w, row.bottom, areaTop)
                     }
                 }
-                // Keyframes of the selected clip (visible ones), in the bottom band of its row.
+                // Keyframes of the selected clip, in the bottom band of its row.
                 val sel = (selState.value as? Selection.ClipSel)?.let { p.clipById(it.id) }
                 val selRow = sel?.let { c -> rs.firstOrNull { r -> r.track?.clips?.any { it.id == c.id } == true } }
                 if (sel != null && selRow != null && sel.hasPicture) {
-                    val b = if (selRow.kind == RowKind.MAIN) selRow.bottom else fy(selRow.bottom)
                     for (k in vm.keyTimes(sel)) {
                         val kx = xOf(sel.startUs + k)
-                        if (kx < g || kx > w - g) continue
-                        out["k:$k"] = IntRect((kx - 12 * dp).roundToInt(), (b - 16 * dp).roundToInt(), (kx + 12 * dp).roundToInt(), b.roundToInt())
+                        put("k:$k", kx - 12 * dp, selRow.bottom - 16 * dp, kx + 12 * dp, selRow.bottom, if (selRow.kind == RowKind.MAIN) 0f else areaTop)
                     }
                 }
                 // The playhead, over the ruler.
-                out["playhead"] = IntRect((cx - 24 * dp).roundToInt(), 0, (cx + 24 * dp).roundToInt(), rulerH.roundToInt())
+                put("playhead", cx - 24 * dp, 0f, cx + 24 * dp, rulerH)
                 out
             }
         }
 
+        // A node with nowhere to be on screen goes far outside it (a click action would otherwise give
+        // even an empty node a 48 dp touch box at the corner).
         fun Modifier.a11yAt(key: String): Modifier = this
-            .offset { a11yRects.value[key]?.topLeft ?: IntOffset.Zero }
+            .offset { a11yRects.value[key]?.topLeft ?: IntOffset(-100_000, -100_000) }
             .layout { m, _ ->
                 val r = a11yRects.value[key]
                 val w = r?.width?.coerceAtLeast(0) ?: 0
@@ -760,7 +762,7 @@ fun Timeline(
             Box(Modifier.a11yAt(c.id).semantics {
                 role = Role.Button
                 contentDescription = label
-                selected = isSel
+                if (isSel) selected = true // announced only when true, not "not selected" on every clip
                 traversalIndex = idx.toFloat()
                 onClick(if (isSel) "Deselect" else "Select") { vm.selectClip(if (isSel) null else c.id); true }
                 customActions = buildList {
@@ -806,7 +808,7 @@ fun Timeline(
                 Box(Modifier.a11yAt(c.id).semantics {
                     role = Role.Button
                     contentDescription = label
-                    selected = isSel
+                    if (isSel) selected = true // announced only when true, not "not selected" on every clip
                     traversalIndex = idx.toFloat()
                     onClick(if (isSel) "Deselect" else "Select") { vm.selectClip(if (isSel) null else c.id); true }
                     customActions = buildList {
@@ -843,7 +845,7 @@ fun Timeline(
             Box(Modifier.a11yAt("c:" + c.id).semantics {
                 role = Role.Button
                 contentDescription = "Caption ${i + 1}, ${c.text.replace('\n', ' ')}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}"
-                selected = isSel
+                if (isSel) selected = true // announced only when true, not "not selected" on every clip
                 traversalIndex = idx.toFloat()
                 onClick(if (isSel) "Deselect" else "Select") {
                     vm.select(if (isSel) Selection.None else Selection.CaptionSel(c.id))

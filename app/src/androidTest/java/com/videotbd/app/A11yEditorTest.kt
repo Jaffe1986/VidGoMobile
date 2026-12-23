@@ -37,6 +37,9 @@ import com.videotbd.core.Project
 import com.videotbd.core.TextStyle
 import com.videotbd.core.Track
 import com.videotbd.core.TrackKind
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertTrue
@@ -56,6 +59,7 @@ class A11yEditorTest {
     val rule = createComposeRule()
 
     private lateinit var project: Project
+    private var showEditor by mutableStateOf(true)
     private val store get() = VideoTbdApp.instance.store
 
     @Before
@@ -70,12 +74,16 @@ class A11yEditorTest {
         ))
         project = Project(name = "A11y test", tracks = listOf(main, text), captions = listOf(Caption(startUs = 500_000, endUs = 1_500_000, text = "Test caption")))
         runBlocking { store.save(project) }
-        rule.setContent { VideoTbdTheme { EditorScreen(projectId = project.id, onBack = {}) } }
+        rule.setContent { VideoTbdTheme { if (showEditor) EditorScreen(projectId = project.id, onBack = {}) } }
         rule.waitUntil(10_000) { rule.onAllNodesWithContentDescription("Play").fetchSemanticsNodes().isNotEmpty() }
     }
 
     @After
     fun tearDown() {
+        // Leave the editor first: it saves when it goes (asynchronously), which would bring the file back.
+        showEditor = false
+        rule.waitForIdle()
+        Thread.sleep(1_000)
         runBlocking { store.delete(project.id) }
     }
 
@@ -127,7 +135,8 @@ class A11yEditorTest {
     @Test
     fun timelineClipsAreSemanticNodesWithActions() {
         val clip2 = node("Colour clip 2, 1 second to 3 seconds")
-        clip2.assert(isButton).assertHasClickAction().assertIsNotSelected()
+        // Unselected clips carry no state (no "not selected" on every clip); the selected one says so.
+        clip2.assert(isButton).assertHasClickAction().assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
         val labels = clip2.fetchSemanticsNode().config[SemanticsActions.CustomActions].map { it.label }
         for (l in listOf("Split at playhead", "Delete", "Trim start +0.1 seconds", "Trim start -0.1 seconds", "Trim end +0.1 seconds", "Trim end -0.1 seconds", "Move earlier", "Move later")) {
             assertTrue("missing $l in $labels", l in labels)
@@ -158,11 +167,11 @@ class A11yEditorTest {
 
     @Test
     fun overlayTextClipMovesAndCaptionIsANode() {
-        val text = node("Text clip 1, \"Hello\", 1 second to 3 seconds")
+        val text = node("Text clip 1, 1 second to 3 seconds, \"Hello\"")
         text.assert(isButton)
         text.customAction("Move later 0.5 seconds")
-        node("Text clip 1, \"Hello\", 1.5 seconds to 3.5 seconds").customAction("Trim start +0.1 seconds")
-        node("Text clip 1, \"Hello\", 1.6 seconds to 3.5 seconds")
+        node("Text clip 1, 1.5 seconds to 3.5 seconds, \"Hello\"").customAction("Trim start +0.1 seconds")
+        node("Text clip 1, 1.6 seconds to 3.5 seconds, \"Hello\"")
         node("Caption 1, Test caption, 0.5 seconds to 1.5 seconds").assert(isButton).click()
         node("Caption 1, Test caption, 0.5 seconds to 1.5 seconds").assertIsSelected()
         node("Add clips").assertHasClickAction()
@@ -189,7 +198,7 @@ class A11yEditorTest {
     @Test
     fun previewSelectionBoxHasTransformActions() {
         rule.onAllNodesWithContentDescription("Playhead").onFirst().performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
-        node("Text clip 1, \"Hello\", 1 second to 3 seconds").click()
+        node("Text clip 1, 1 second to 3 seconds, \"Hello\"").click()
         val box = node("Selected text layer")
         box.assert(hasState("position 50%, 50%, scale 100%, rotation 0 degrees"))
         box.customAction("Scale up 10 percent")
@@ -214,7 +223,7 @@ class A11yEditorTest {
 
         // Text clip: transform sliders read "label, value unit"; bold is a toggle.
         rule.onAllNodesWithContentDescription("Playhead").onFirst().performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
-        node("Text clip 1, \"Hello\", 1 second to 3 seconds").click()
+        node("Text clip 1, 1 second to 3 seconds, \"Hello\"").click()
         rule.onNodeWithText("Transform").click()
         node("Scale").assert(hasState("100.0%")).assert(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
         node("Rotation").assert(hasState("0.0 degrees"))
@@ -223,8 +232,10 @@ class A11yEditorTest {
         node("Previous keyframe").assertIsNotEnabled()
         node("Done").click()
         rule.onNodeWithText("Font").click()
-        node("Bold").assertIsOff().click()
-        node("Bold").assertIsOn()
+        // Text starts bold: the toggle reports it, and flips.
+        node("Bold").assertIsOn().click()
+        node("Bold").assertIsOff()
+        node("Italic").assertIsOff()
         node("Done").click()
         rule.onNodeWithText("Style").click()
         rule.onNode(hasText("Stroke") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Selected)).click()

@@ -52,3 +52,4 @@ commons-compress = { group = "org.apache.commons", name = "commons-compress", ve
 # Compose UI tests (appended by the accessibility pass; versions from the Compose BOM).
 compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
 compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }
+androidx-test-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version = "3.7.0" }
