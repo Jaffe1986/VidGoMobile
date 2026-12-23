@@ -35,18 +35,25 @@ internal fun interface SubjectDetector {
     fun detect(frame: Bitmap): FloatArray?
 }
 
-/** Faces first (MediaPipe short-range face detector), then objects (EfficientDet-Lite0), then person saliency. */
+/**
+ * Faces first (MediaPipe short-range face detector), then objects (EfficientDet-Lite0, downloaded on first use:
+ * skipped until it is there, and fetched in the background), then person saliency.
+ */
 internal class MediaPipeSubjectDetector(context: Context) : SubjectDetector, AutoCloseable {
     private val faces: FaceDetector? = create("faces") { d ->
         FaceDetector.createFromOptions(context, FaceDetector.FaceDetectorOptions.builder()
             .setBaseOptions(BaseOptions.builder().setModelAssetPath(FACE_MODEL).setDelegate(d).build())
             .setRunningMode(RunningMode.IMAGE).setMinDetectionConfidence(0.5f).build())
     }
-    private val objects: ObjectDetector? = create("objects") { d ->
-        ObjectDetector.createFromOptions(context, ObjectDetector.ObjectDetectorOptions.builder()
-            .setBaseOptions(BaseOptions.builder().setModelAssetPath(OBJECT_MODEL).setDelegate(d).build())
-            .setRunningMode(RunningMode.IMAGE).setScoreThreshold(0.35f).setMaxResults(8).build())
+    private val objects: ObjectDetector? = objectModel(context)?.let { file ->
+        create("objects") { d ->
+            ObjectDetector.createFromOptions(context, ObjectDetector.ObjectDetectorOptions.builder()
+                .setBaseOptions(BaseOptions.builder().setModelAssetBuffer(ModelStore.map(file)).setDelegate(d).build())
+                .setRunningMode(RunningMode.IMAGE).setScoreThreshold(0.35f).setMaxResults(8).build())
+        }
     }
+    /** The object detector is in use (false while its model is not downloaded). */
+    val hasObjects: Boolean get() = objects != null
     private val segmenter: PersonSegmenter? = try { PersonSegmenter(context, PersonSegmenter.MODEL_SELFIE) } catch (t: Throwable) { null }
     private var prob = FloatArray(0)
 
@@ -122,7 +129,18 @@ internal class MediaPipeSubjectDetector(context: Context) : SubjectDetector, Aut
     companion object {
         const val TAG = "VisionReframe"
         const val FACE_MODEL = "vision/blaze_face_short_range.tflite"
-        const val OBJECT_MODEL = "vision/efficientdet_lite0.tflite"
+
+        /** Tests: pretend the object model is missing (as when offline before its first download). */
+        @Volatile var objectsDisabled = false
+
+        /** The downloaded EfficientDet file, or null (then a background download starts when online). */
+        fun objectModel(context: Context): java.io.File? {
+            if (objectsDisabled) return null
+            val m = ModelStore.OBJECT_DETECTOR
+            if (ModelStore.isDownloaded(context, m)) return ModelStore.file(context, m)
+            ModelStore.downloadInBackground(context, m)
+            return null
+        }
 
         /** Centre of the biggest face, or of all faces at least half its size. */
         fun facesCentre(boxes: List<RectF>, w: Float, h: Float): FloatArray {

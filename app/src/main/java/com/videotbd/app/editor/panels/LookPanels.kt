@@ -192,11 +192,12 @@ fun EffectsPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
             if (active != null) {
                 val info = EffectCatalog.get(active.type)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                    IconButton(onClick = { vm.editClip { cl -> cl.copy(effects = cl.effects.map { if (it.id == active.id) it.copy(enabled = !it.enabled) else it }) } }) {
-                        Icon(if (active.enabled) Icons.Default.Visibility else Icons.Default.VisibilityOff, "Toggle", tint = Palette.Text)
+                    val name = info?.name ?: active.type
+                    androidx.compose.material3.IconToggleButton(checked = active.enabled, onCheckedChange = { on -> vm.editClip { cl -> cl.copy(effects = cl.effects.map { if (it.id == active.id) it.copy(enabled = on) else it }) } }) {
+                        Icon(if (active.enabled) Icons.Default.Visibility else Icons.Default.VisibilityOff, "Show $name", tint = Palette.Text)
                     }
                     IconButton(onClick = { vm.editClip { cl -> cl.copy(effects = cl.effects.filter { it.id != active.id }) }; activeId = null }) {
-                        Icon(Icons.Default.Delete, "Remove", tint = Palette.Text)
+                        Icon(Icons.Default.Delete, "Remove $name", tint = Palette.Text)
                     }
                 }
                 for (pi in info?.params.orEmpty()) {

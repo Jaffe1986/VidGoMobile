@@ -21,9 +21,13 @@ import kotlinx.coroutines.currentCoroutineContext
 object SpeechModels {
     data class Model(val id: String, val label: String, val file: String, val sizeBytes: Long, val sha256: String, val englishOnly: Boolean)
 
-    /** The default model size. */
+    /** The default model size when the phone is not known (see [defaultSize]). */
     const val DEFAULT_SIZE = "base"
     val sizes: List<String> = listOf("tiny", "base", "small")
+
+    /** The model size to preselect on this phone: "tiny" on a low-end phone, else "base" (DeviceTier). */
+    fun defaultSize(context: Context): String =
+        com.videotbd.engine.DeviceTier.profile(context).whisperModel.takeIf { it in sizes } ?: DEFAULT_SIZE
 
     private val catalog = listOf(
         Model("tiny", "Tiny (fast, 32 MB)", "ggml-tiny-q5_1.bin", 32152673, "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7", false),

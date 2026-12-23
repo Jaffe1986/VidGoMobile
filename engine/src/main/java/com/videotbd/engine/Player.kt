@@ -65,12 +65,16 @@ class Player(private val context: Context) {
     @Volatile private var audioStartUs = 0L
     private var mixerFailed = false
 
+    /** What this phone can take (preview size, decoders); read once. */
+    private val profile = DeviceTier.profile(context)
+
     init {
+        Thermal.init(context)
         render.post {
             val e = EglCore()
             egl = e
             pbuffer = e.pbuffer(1, 1).also { e.makeCurrent(it) }
-            compositor = Compositor(context)
+            compositor = Compositor(context).also { it.maxDecoders = profile.maxDecoders }
         }
     }
 
@@ -218,11 +222,13 @@ class Player(private val context: Context) {
             c.prune()
             shownProject = p
         }
-        // Render at the size the canvas takes on screen.
+        // Shown at the size the canvas takes on screen; rendered at that size too, up to the tier's cap
+        // (smaller while the phone is hot), and scaled up by present().
         val canvas = p.canvas
         val k = min(surfaceW.toFloat() / canvas.width, surfaceH.toFloat() / canvas.height)
-        val rw = max(2, (canvas.width * k).roundToInt() and 1.inv())
-        val rh = max(2, (canvas.height * k).roundToInt() and 1.inv())
+        val dw = max(2, (canvas.width * k).roundToInt() and 1.inv())
+        val dh = max(2, (canvas.height * k).roundToInt() and 1.inv())
+        val (rw, rh) = renderSize(dw, dh, previewCap(profile, Thermal.isHot))
         try {
             c.setSize(rw, rh)
             c.render(t)
@@ -230,10 +236,33 @@ class Player(private val context: Context) {
             GLES30.glViewport(0, 0, surfaceW, surfaceH)
             GLES30.glClearColor(0.086f, 0.09f, 0.102f, 1f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-            c.present((surfaceW - rw) / 2, (surfaceH - rh) / 2, rw, rh)
+            c.present((surfaceW - dw) / 2, (surfaceH - dh) / 2, dw, dh)
             e.swap(w)
         } catch (ex: Exception) {
             Log.e("Player", "render failed at $t", ex)
+        }
+    }
+
+    /** The compositor's decoder limit, read on the render thread (tests). */
+    internal fun compositorMaxDecoders(): Int {
+        var n = -1
+        val done = CountDownLatch(1)
+        render.post { n = compositor?.maxDecoders ?: -1; done.countDown() }
+        done.await(2, TimeUnit.SECONDS)
+        return n
+    }
+
+    internal companion object {
+        /** The preview's long-side cap: the tier's, two thirds of it while the phone is hot. */
+        fun previewCap(profile: DeviceTier.Profile, hot: Boolean): Int =
+            if (hot) (profile.previewLongSide * 2 / 3) and 1.inv() else profile.previewLongSide
+
+        /** [w] x [h] scaled down (aspect kept, even sizes) so the long side is at most [cap]. */
+        fun renderSize(w: Int, h: Int, cap: Int): Pair<Int, Int> {
+            val long = max(w, h)
+            if (long <= cap) return w to h
+            val s = cap.toFloat() / long
+            return max(2, (w * s).roundToInt() and 1.inv()) to max(2, (h * s).roundToInt() and 1.inv())
         }
     }
 

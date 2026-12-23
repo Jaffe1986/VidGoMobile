@@ -77,13 +77,14 @@ object Gl {
     }
 }
 
-/** A colour framebuffer with an RGBA8 texture. */
-class Fbo(val width: Int, val height: Int) {
+/** A colour framebuffer with an RGBA8 texture, or RGBA16F ([float]) for 10-bit HDR work. */
+class Fbo(val width: Int, val height: Int, val float: Boolean = false) {
     val texture: Int = Gl.texture2d()
     val id: Int
 
     init {
-        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        if (float) GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA16F, width, height, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, null)
+        else GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, width, height, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
         val f = IntArray(1)
         GLES30.glGenFramebuffers(1, f, 0)
         id = f[0]
@@ -107,6 +108,14 @@ class Fbo(val width: Int, val height: Int) {
     fun release() {
         GLES30.glDeleteFramebuffers(1, intArrayOf(id), 0)
         Gl.deleteTexture(texture)
+    }
+
+    /** Reads a float framebuffer back as RGBA floats (bottom row first). For tests. */
+    fun readFloat(): java.nio.FloatBuffer {
+        bind()
+        val buf = ByteBuffer.allocateDirect(width * height * 16).order(ByteOrder.nativeOrder())
+        GLES30.glReadPixels(0, 0, width, height, GLES30.GL_RGBA, GLES30.GL_FLOAT, buf)
+        return buf.asFloatBuffer()
     }
 
     /** Reads the pixels back (RGBA, bottom row first). For tests and frame export. */

@@ -123,8 +123,25 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.videotbd.app.editor.panels.PanelHost
 import com.videotbd.app.export.ExportScreen
 import com.videotbd.app.home.RenameDialog
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.material3.ripple
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
 import com.videotbd.app.ui.AccentButton
 import com.videotbd.app.ui.ToolButton
+import com.videotbd.app.ui.touchTarget
+import com.videotbd.app.util.spokenTime
 import com.videotbd.app.ui.theme.Palette
 import com.videotbd.app.util.Errors
 import com.videotbd.app.util.formatTime
@@ -286,12 +303,15 @@ class EditorActions(
 
 @Composable
 private fun TopBar(name: String, onBack: () -> Unit, onRename: () -> Unit, onExport: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back", tint = Palette.Text) }
-        Text(
-            name, color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).clickable(onClick = onRename).padding(horizontal = 8.dp, vertical = 6.dp),
-        )
+        Box(
+            Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp)).clickable(onClickLabel = "Rename project", role = Role.Button, onClick = onRename)
+                .padding(horizontal = 8.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(name, color = Palette.Text, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         AccentButton("Export", onClick = onExport, icon = Icons.Default.FileUpload, height = 38.dp, modifier = Modifier.padding(end = 8.dp))
     }
 }
@@ -303,12 +323,27 @@ private fun JobBanner() {
     val s = st
     if (s is JobState.Running) {
         val ctx = LocalContext.current
-        Row(Modifier.fillMaxWidth().background(Palette.Surface1).padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(s.title, color = Palette.Text, fontSize = 12.sp, modifier = Modifier.width(140.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp), color = Palette.Accent, trackColor = Palette.Surface2)
-            Text("${(s.progress * 100).toInt()}%", color = Palette.Muted, fontSize = 12.sp)
-            Text("Cancel", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 10.dp).clickable { JobService.cancel(ctx) }.padding(4.dp))
+        val src = remember { MutableInteractionSource() }
+        Row(Modifier.fillMaxWidth().background(Palette.Surface1).padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            // Read as one line; the polite announcements come from JobAnnouncer (always on top).
+            Row(
+                Modifier.weight(1f).clearAndSetSemantics {
+                    contentDescription = "${s.title}, ${(s.progress * 100).toInt()} percent"
+                    progressBarRangeInfo = ProgressBarRangeInfo(s.progress.coerceIn(0f, 1f), 0f..1f)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(s.title, color = Palette.Text, fontSize = 12.sp, modifier = Modifier.width(140.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                LinearProgressIndicator(progress = { s.progress }, modifier = Modifier.weight(1f).padding(horizontal = 8.dp), color = Palette.Accent, trackColor = Palette.Surface2)
+                Text("${(s.progress * 100).toInt()}%", color = Palette.Muted, fontSize = 12.sp)
+            }
+            Box(
+                Modifier.padding(start = 6.dp).touchTarget(src) { JobService.cancel(ctx) }.semantics { contentDescription = "Cancel ${s.title}" }
+                    .clip(RoundedCornerShape(6.dp)).indication(src, ripple()).padding(horizontal = 6.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("Cancel", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
@@ -326,16 +361,16 @@ private fun TransportRow(vm: EditorViewModel, p: Project, fullscreen: Boolean) {
     val inClip = sel != null && playhead >= sel.startUs && playhead <= sel.endUs
 
     Row(
-        Modifier.fillMaxWidth().height(48.dp).background(if (fullscreen) Color.Black else Palette.Bg0).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(if (fullscreen) Color.Black else Palette.Bg0).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             "${formatTime(playhead)} / ${formatTime(p.durationUs)}",
-            color = Palette.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium,
-            modifier = Modifier.weight(1f).padding(start = 8.dp),
+            color = Palette.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1,
+            modifier = Modifier.weight(1f).padding(start = 8.dp).playheadSemantics(vm, playhead, p.durationUs),
             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         )
-        Box(Modifier.size(44.dp).clip(CircleShape).clickable { vm.togglePlay() }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { vm.togglePlay() }, contentAlignment = Alignment.Center) {
             Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pause" else "Play", tint = Palette.Text, modifier = Modifier.size(32.dp))
         }
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
@@ -343,19 +378,19 @@ private fun TransportRow(vm: EditorViewModel, p: Project, fullscreen: Boolean) {
                 IconButton(onClick = { vm.undo() }, enabled = canUndo) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo", tint = if (canUndo) Palette.Text else Palette.Border) }
                 IconButton(onClick = { vm.redo() }, enabled = canRedo) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo", tint = if (canRedo) Palette.Text else Palette.Border) }
                 IconButton(onClick = { vm.toggleKeyframe() }, enabled = keyable && inClip) {
-                    KeyDiamondIcon(filled = hasKey, enabled = keyable && inClip)
+                    KeyDiamondIcon(filled = hasKey, enabled = keyable && inClip, contentDescription = if (hasKey) "Remove keyframe" else "Add keyframe")
                 }
             }
             IconButton(onClick = { vm.fullscreen.value = !fullscreen; if (!fullscreen) vm.select(Selection.None) }) {
-                Icon(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, "Full screen", tint = Palette.Text)
+                Icon(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, if (fullscreen) "Exit full screen" else "Full screen", tint = Palette.Text)
             }
         }
     }
 }
 
 @Composable
-fun KeyDiamondIcon(filled: Boolean, enabled: Boolean, size: androidx.compose.ui.unit.Dp = 20.dp) {
-    androidx.compose.foundation.Canvas(Modifier.size(size)) {
+fun KeyDiamondIcon(filled: Boolean, enabled: Boolean, size: androidx.compose.ui.unit.Dp = 20.dp, contentDescription: String? = null) {
+    androidx.compose.foundation.Canvas(Modifier.size(size).then(if (contentDescription != null) Modifier.semantics { this.contentDescription = contentDescription } else Modifier)) {
         val c = center
         val r = this.size.minDimension / 2 * 0.8f
         val path = androidx.compose.ui.graphics.Path().apply { moveTo(c.x, c.y - r); lineTo(c.x + r, c.y); lineTo(c.x, c.y + r); lineTo(c.x - r, c.y); close() }
@@ -493,10 +528,10 @@ private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorAction
     }
 
     val showBack = sel != null || selection is Selection.CaptionSel || menu != Menu.ROOT
-    Row(Modifier.fillMaxWidth().height(76.dp).background(Palette.Bg1), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 76.dp).background(Palette.Bg1), verticalAlignment = Alignment.CenterVertically) {
         if (showBack) {
             Box(
-                Modifier.width(44.dp).height(76.dp).clickable { if (menu != Menu.ROOT && selection == Selection.None) vm.menu.value = Menu.ROOT else vm.select(Selection.None) },
+                Modifier.width(48.dp).height(76.dp).clickable(role = Role.Button) { if (menu != Menu.ROOT && selection == Selection.None) vm.menu.value = Menu.ROOT else vm.select(Selection.None) },
                 contentAlignment = Alignment.Center,
             ) { Icon(Icons.Default.ChevronLeft, "Back", tint = Palette.Text, modifier = Modifier.size(28.dp)) }
             Box(Modifier.width(1.dp).height(40.dp).background(Palette.Border))
@@ -505,4 +540,41 @@ private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorAction
             for (t in tools) ToolButton(t.icon, t.label, t.onClick, enabled = t.enabled, badge = t.badge)
         }
     }
+}
+
+/**
+ * The playhead as an accessible scrubber: its position in seconds as a range, set directly or moved by
+ * one or five seconds with the custom actions (TalkBack's swipe up/down moves it by one second).
+ */
+fun Modifier.playheadSemantics(vm: EditorViewModel, playheadUs: Long, durationUs: Long, label: String = "Playhead"): Modifier = semantics {
+    val durS = (durationUs / 1e6f).coerceAtLeast(0.1f)
+    contentDescription = label
+    stateDescription = "${spokenTime(playheadUs)} of ${spokenTime(durationUs)}"
+    progressBarRangeInfo = ProgressBarRangeInfo((playheadUs / 1e6f).coerceIn(0f, durS), 0f..durS, steps = (durS.toInt() - 1).coerceAtLeast(0))
+    setProgress("Seek") { v -> vm.pause(); vm.seek((v * 1e6).toLong(), true); true }
+    fun step(name: String, d: Long) = CustomAccessibilityAction(name) { vm.pause(); vm.seek(vm.playhead.value + d, true); true }
+    customActions = listOf(
+        step("Back 1 second", -1_000_000), step("Forward 1 second", 1_000_000),
+        step("Back 5 seconds", -5_000_000), step("Forward 5 seconds", 5_000_000),
+    )
+}
+
+/**
+ * Announces background jobs politely: every 10 % of progress, then how the job ended. A one-pixel node at the
+ * top of the window, drawn last so no screen (the export sheet included) covers it.
+ */
+@Composable
+fun JobAnnouncer(modifier: Modifier = Modifier) {
+    val st by JobService.state.collectAsState()
+    val msg = when (val s = st) {
+        is JobState.Running -> "${s.title}, ${((s.progress * 100).toInt() / 10) * 10} percent"
+        is JobState.Done -> "${s.title} finished"
+        is JobState.Failed -> "${s.title} failed"
+        is JobState.Cancelled -> "${s.title} cancelled"
+        null -> ""
+    }
+    Box(modifier.fillMaxWidth().height(1.dp).clearAndSetSemantics {
+        liveRegion = LiveRegionMode.Polite
+        if (msg.isNotEmpty()) contentDescription = msg
+    })
 }

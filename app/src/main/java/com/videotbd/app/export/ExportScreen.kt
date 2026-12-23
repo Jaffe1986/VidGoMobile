@@ -67,6 +67,7 @@ import com.videotbd.app.work.JobState
 import com.videotbd.app.work.Progress
 import com.videotbd.core.Captions
 import com.videotbd.core.Project
+import com.videotbd.engine.DeviceTier
 import com.videotbd.engine.ExportSettings
 import com.videotbd.engine.Exporter
 import kotlinx.coroutines.CancellationException
@@ -86,7 +87,12 @@ fun ExportScreen(vm: EditorViewModel, p: Project, onClose: () -> Unit) {
     val hevcOk = remember { quiet(false) { Exporter.supportsHevc() } }
     var hevc by rememberSaveable { mutableStateOf(false) }
     val maxRes = remember(hevc) { quiet(2160) { Exporter.maxResolution(hevc) } }
+    val allow4k = remember { quiet(true) { DeviceTier.profile(ctx).allow4kExport } }
     var res by rememberSaveable { mutableStateOf(1080) }
+    // 10-bit HDR: offered when the project has HDR clips (phone HDR video) and the phone can encode it.
+    val hasHdr = remember(p) { Exporter.projectHasHdr(p) }
+    val hdrOk = remember { quiet(false) { Exporter.supportsHdr() } }
+    var hdr by rememberSaveable { mutableStateOf(true) }
     var fps by rememberSaveable { mutableStateOf(p.canvas.frameRate.coerceIn(24, 60)) }
     var quality by rememberSaveable { mutableStateOf("recommended") }
     var burn by rememberSaveable { mutableStateOf(p.captions.isNotEmpty() && p.captionsVisible) }
@@ -123,6 +129,10 @@ fun ExportScreen(vm: EditorViewModel, p: Project, onClose: () -> Unit) {
                         Pill(label, res == r, { res = r }, enabled = r <= maxRes)
                     }
                 }
+                if (res >= 2160 && !allow4k) Text(
+                    "4K isn't recommended on this phone: the export may be slow and run hot.",
+                    color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
                 SectionLabel("Frame rate")
                 PillRow { for (f in listOf(24, 25, 30, 50, 60)) Pill("$f", fps == f, { fps = f }) }
                 SectionLabel("Quality")
@@ -134,6 +144,9 @@ fun ExportScreen(vm: EditorViewModel, p: Project, onClose: () -> Unit) {
                     Pill("H.264 (most compatible)", !hevc, { hevc = false })
                     Pill("HEVC (smaller)", hevc, { hevc = true }, enabled = hevcOk)
                 }
+                if (hasHdr) ToggleRow("HDR (10-bit)", hdr && hdrOk, { hdr = it }, enabled = hdrOk,
+                    sub = if (hdrOk) "Keeps the brightness and colour of your HDR footage (HEVC). Off: standard video for any screen."
+                    else "This phone can't encode HDR video; it exports as standard video")
                 ToggleRow("Burn in captions", burn, { burn = it }, enabled = p.captions.isNotEmpty(), sub = if (p.captions.isEmpty()) "No captions in this project" else null)
                 ToggleRow("Also save captions (.srt)", srt, { srt = it }, enabled = p.captions.isNotEmpty())
                 Spacer(Modifier.height(16.dp))
@@ -143,7 +156,7 @@ fun ExportScreen(vm: EditorViewModel, p: Project, onClose: () -> Unit) {
             AccentButton("Export video", icon = Icons.Default.FileUpload, modifier = Modifier.fillMaxWidth().padding(16.dp), height = 52.dp, onClick = {
                 if (Build.VERSION.SDK_INT >= 33) notify.launch(Manifest.permission.POST_NOTIFICATIONS)
                 vm.saveNow()
-                val settings = ExportSettings(resolution = min(res, maxRes), fps = fps, quality = quality, hevc = hevc && hevcOk, burnCaptions = burn, writeSrt = srt)
+                val settings = ExportSettings(resolution = min(res, maxRes), fps = fps, quality = quality, hevc = hevc && hevcOk, burnCaptions = burn, writeSrt = srt, hdr = hasHdr && hdr && hdrOk)
                 (mine as? JobState.Cancelled)?.let { JobService.consume(it.id) }
                 startExport(ctx.applicationContext, p, settings)
             })

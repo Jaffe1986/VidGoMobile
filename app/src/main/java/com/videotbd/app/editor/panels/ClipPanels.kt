@@ -57,6 +57,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
+import com.videotbd.app.ui.PillMode
+import com.videotbd.app.ui.colorName
+import com.videotbd.app.ui.spokenValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -208,8 +227,9 @@ private fun CurveEditor(curve: List<SpeedPoint>, onChange: (List<SpeedPoint>) ->
     val haptics = rememberHaptics()
     var drag by remember { mutableIntStateOf(-1) }
     val curveState = androidx.compose.runtime.rememberUpdatedState(curve)
+    BoxWithConstraints(Modifier.fillMaxWidth().height(110.dp).padding(horizontal = 16.dp)) {
     Canvas(
-        Modifier.fillMaxWidth().height(110.dp).padding(horizontal = 16.dp).background(Palette.Surface1, RoundedCornerShape(10.dp))
+        Modifier.fillMaxSize().background(Palette.Surface1, RoundedCornerShape(10.dp))
             .pointerInput(Unit) {
                 detectDragGestures(
                     onDragStart = { o ->
@@ -243,6 +263,23 @@ private fun CurveEditor(curve: List<SpeedPoint>, onChange: (List<SpeedPoint>) ->
             val y = size.height * (1 - (log10(pt.speed.toDouble().coerceIn(0.1, 10.0)) + 1) / 2).toFloat()
             drawCircle(Color.White, 6.dp.toPx(), Offset(pt.t * size.width, y))
         }
+    }
+    // For TalkBack: each point is an adjustable value (log scale), swipe up/down or set directly.
+    for ((i, pt) in curve.withIndex()) {
+        val node = 32.dp
+        Box(
+            Modifier.offset(x = (maxWidth * pt.t - node / 2).coerceIn(0.dp, maxWidth - node)).size(node, maxHeight).semantics {
+                contentDescription = "Speed curve point ${i + 1} of ${curve.size}"
+                stateDescription = spokenValue(formatSpeed(pt.speed))
+                progressBarRangeInfo = ProgressBarRangeInfo(log10(pt.speed.coerceIn(0.1f, 10f)), -1f..1f)
+                setProgress("Set speed") { v ->
+                    val s = 10f.pow(v.coerceIn(-1f, 1f))
+                    onChange(curveState.value.mapIndexed { j, q -> if (j == i) q.copy(speed = (s * 100).roundToInt() / 100f) else q })
+                    true
+                }
+            },
+        )
+    }
     }
 }
 
@@ -304,7 +341,7 @@ fun TransformPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) 
         IconButton(onClick = { keys.lastOrNull { it < t - vm.keyTolUs }?.let { vm.seek(c.startUs + it, true) } }, enabled = keys.any { it < t - vm.keyTolUs }) {
             Icon(Icons.Default.ChevronLeft, "Previous keyframe", tint = Palette.Text)
         }
-        IconButton(onClick = { vm.toggleKeyframe() }) { KeyDiamondIcon(hasKey, true, 22.dp) }
+        IconButton(onClick = { vm.toggleKeyframe() }) { KeyDiamondIcon(hasKey, true, 22.dp, if (hasKey) "Remove keyframe" else "Add keyframe") }
         IconButton(onClick = { keys.firstOrNull { it > t + vm.keyTolUs }?.let { vm.seek(c.startUs + it, true) } }, enabled = keys.any { it > t + vm.keyTolUs }) {
             Icon(Icons.Default.ChevronRight, "Next keyframe", tint = Palette.Text)
         }
@@ -346,15 +383,18 @@ private fun defaultScale(p: Project, c: Clip): Float = when {
 
 @Composable
 private fun TransformRow(label: String, value: Float, range: ClosedFloatingPointRange<Float>, unit: String, animated: Boolean, onChange: (Float) -> Unit, onDone: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(48.dp).padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Palette.Text, fontSize = 13.sp, modifier = Modifier.width(64.dp))
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = Palette.Text, fontSize = 13.sp, modifier = Modifier.width(64.dp).clearAndSetSemantics {})
         if (animated) Box(Modifier.size(6.dp).background(Palette.Keyframe, CircleShape)) else Spacer(Modifier.size(6.dp))
         androidx.compose.material3.Slider(
             value = value.coerceIn(range.start, range.endInclusive), onValueChange = onChange, onValueChangeFinished = onDone, valueRange = range,
-            modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp).semantics {
+                contentDescription = label
+                stateDescription = (if (unit == "°") "%.1f degrees" else "%.1f$unit").format(value) + if (animated) ", keyframed" else ""
+            },
             colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Palette.Text, activeTrackColor = Palette.Accent, inactiveTrackColor = Palette.Surface2),
         )
-        NumberField(value, unit) { v ->
+        NumberField(value, unit, label) { v ->
             // Typed values may go past the slider: down to a quarter of a positive minimum, or 4x either way.
             val lo = if (range.start > 0f) range.start / 4 else range.start * 4
             onChange(v.coerceIn(lo, range.endInclusive * 4)); onDone()
@@ -364,19 +404,23 @@ private fun TransformRow(label: String, value: Float, range: ClosedFloatingPoint
 
 /** A compact numeric field that commits on Done. */
 @Composable
-fun NumberField(value: Float, unit: String, onCommit: (Float) -> Unit) {
+fun NumberField(value: Float, unit: String, label: String? = null, onCommit: (Float) -> Unit) {
     var text by remember(value) { mutableStateOf("%.1f".format(value)) }
     var focused by remember { mutableStateOf(false) }
-    Row(Modifier.width(76.dp).height(34.dp).background(Palette.Surface1, RoundedCornerShape(8.dp)).border(1.dp, if (focused) Palette.Accent else Palette.Border, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    val focus = remember { FocusRequester() }
+    // 34 dp to the eye; the whole 48 dp target around it focuses the field.
+    Row(Modifier.pointerInput(Unit) { detectTapGestures { focus.requestFocus() } }.minimumInteractiveComponentSize()
+        .width(76.dp).heightIn(min = 34.dp).background(Palette.Surface1, RoundedCornerShape(8.dp)).border(1.dp, if (focused) Palette.Accent else Palette.Border, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         BasicTextField(
             text, { text = it }, singleLine = true,
             textStyle = TextStyle(color = Palette.Text, fontSize = 13.sp, textAlign = TextAlign.End),
             cursorBrush = SolidColor(Palette.Accent),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { text.replace(',', '.').toFloatOrNull()?.let(onCommit) }),
-            modifier = Modifier.weight(1f).onFocusChanged { focused = it.isFocused },
+            modifier = Modifier.weight(1f).focusRequester(focus).onFocusChanged { focused = it.isFocused }
+                .semantics { contentDescription = if (label != null) "$label value, ${if (unit == "°") "degrees" else unit}" else unit },
         )
-        Text(unit, color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 2.dp))
+        Text(unit, color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(start = 2.dp).clearAndSetSemantics {})
     }
 }
 
@@ -427,10 +471,10 @@ fun TransitionPanel(vm: EditorViewModel, p: Project, clipId: String, close: () -
     PanelScaffold("Transition", close, actions = {
         Text(
             "Apply to all", color = Palette.Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button) {
                 vm.edit { TimelineEdit.setTransitionAll(it, tr) }
                 Errors.toast(if (tr == null) "Removed all transitions" else "Applied to all cuts")
-            }.padding(horizontal = 10.dp, vertical = 8.dp),
+            }.minimumInteractiveComponentSize().padding(horizontal = 10.dp, vertical = 8.dp),
         )
     }) {
         // Duration first, so it stays in view above the grid.
@@ -597,7 +641,7 @@ fun ChromaPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
             ToggleRow("Remove a colour", k != null, { on -> vm.editClip { it.copy(chromaKey = if (on) (it.chromaKey ?: ChromaKey()) else null) } })
             if (k != null) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(Modifier.size(36.dp).clip(CircleShape).background(Color(k.color)).border(2.dp, Palette.Text, CircleShape))
+                    Box(Modifier.size(36.dp).clip(CircleShape).background(Color(k.color)).border(2.dp, Palette.Text, CircleShape).semantics { contentDescription = "Key colour, ${colorName(k.color)}" })
                     Pill("Green", k.color == 0xFF00B140.toInt(), { set { it.copy(color = 0xFF00B140.toInt()) }; vm.seal() })
                     Pill("Blue", k.color == 0xFF0047BB.toInt(), { set { it.copy(color = 0xFF0047BB.toInt()) }; vm.seal() })
                     GhostButton("Pick", icon = Icons.Default.Colorize, onClick = {
@@ -662,8 +706,19 @@ fun CleanAudioPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit)
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Hold to hear the original.
                 Box(
-                    Modifier.height(44.dp).clip(RoundedCornerShape(22.dp)).background(if (comparing) Palette.Accent else Palette.Surface1)
-                        .border(1.dp, Palette.Border, RoundedCornerShape(22.dp))
+                    Modifier
+                        // TalkBack can't hold: a double-tap switches between the original and the cleaned sound.
+                        .clearAndSetSemantics {
+                            role = Role.Button
+                            contentDescription = "Compare with the original"
+                            stateDescription = if (comparing) "Playing the original" else "Playing the cleaned sound"
+                            onClick(if (comparing) "Hear the cleaned sound" else "Hear the original") {
+                                comparing = !comparing
+                                vm.player.setCleanBypass(comparing)
+                                if (comparing && !vm.playing.value) vm.togglePlay()
+                                true
+                            }
+                        }
                         .pointerInput(Unit) {
                             detectTapGestures(onPress = {
                                 comparing = true
@@ -673,7 +728,10 @@ fun CleanAudioPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit)
                                 vm.player.setCleanBypass(false)
                                 comparing = false
                             })
-                        }.padding(horizontal = 16.dp),
+                        }
+                        .minimumInteractiveComponentSize().heightIn(min = 44.dp).clip(RoundedCornerShape(22.dp)).background(if (comparing) Palette.Accent else Palette.Surface1)
+                        .border(1.dp, Palette.Border, RoundedCornerShape(22.dp))
+                        .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text(if (comparing) "Original" else "Hold to compare", color = if (comparing) Palette.OnAccent else Palette.Text, fontSize = 14.sp) }
                 GhostButton("Scan", icon = Icons.Default.Search, onClick = {
@@ -713,7 +771,7 @@ fun BeatsPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
             if (c.beatsUs.isNotEmpty()) {
                 SectionLabel("Auto-cut the main track to the beat")
                 PillRow {
-                    for (n in listOf(1, 2, 4, 8)) Pill(if (n == 1) "Every beat" else "Every $n beats", false, {
+                    for (n in listOf(1, 2, 4, 8)) Pill(if (n == 1) "Every beat" else "Every $n beats", false, mode = PillMode.ACTION, onClick = {
                         val before = vm.current
                         vm.edit { pr -> safe("Auto-cut", pr) { com.videotbd.ai.BeatSync.autoCutToBeats(pr, c.id, n) } }
                         // The cuts move by fractions of a second: say what happened.

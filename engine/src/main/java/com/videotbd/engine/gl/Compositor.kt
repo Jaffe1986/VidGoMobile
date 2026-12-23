@@ -61,6 +61,36 @@ class Compositor(private val context: Context) {
 
     private val progLayerOes = Prog(Gl.program(Shaders.LAYER_VS, Shaders.LAYER_FS_OES))
     private val progLayer2d = Prog(Gl.program(Shaders.LAYER_VS, Shaders.LAYER_FS_2D))
+    /** Raw 10-bit YUV sampling for HDR video in HDR export (needs GL_EXT_YUV_target); made on first use. */
+    private var progLayerY2Y: Prog? = null
+    private var y2yTried = false
+
+    /**
+     * HDR output: the working space is BT.2020 HLG signal in 16-bit float framebuffers, HDR video keeps its
+     * signal (no tone-mapping) and SDR material is mapped in at SDR white = 75 % HLG. Set before [setSize].
+     */
+    var hdrOutput = false
+        set(v) {
+            if (field == v) return
+            field = v
+            val (w, h) = width to height
+            width = 0; height = 0
+            if (w > 0) setSize(w, h)
+        }
+
+    private fun y2yProgram(): Prog? {
+        if (!y2yTried) {
+            y2yTried = true
+            val ext = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
+            if (ext.contains("GL_EXT_YUV_target")) progLayerY2Y = try {
+                Prog(Gl.program(Shaders.LAYER_VS, Shaders.LAYER_FS_Y2Y))
+            } catch (e: Exception) {
+                android.util.Log.w("Compositor", "YUV sampling unavailable: $e")
+                null
+            }
+        }
+        return progLayerY2Y
+    }
     private val progEffect = Prog(Gl.program(Shaders.FULLSCREEN_VS, Shaders.EFFECT_FS))
     private val progBlend = Prog(Gl.program(Shaders.FULLSCREEN_VS, Shaders.BLEND_FS))
     private val progTransition = Prog(Gl.program(Shaders.FULLSCREEN_VS, Shaders.TRANSITION_FS))
@@ -129,9 +159,10 @@ class Compositor(private val context: Context) {
         width = max(2, w)
         height = max(2, h)
         listOf(baseA, baseB, layerA, layerB, layerC, smallA, smallB).forEach { it?.release() }
-        baseA = Fbo(width, height); baseB = Fbo(width, height)
-        layerA = Fbo(width, height); layerB = Fbo(width, height); layerC = Fbo(width, height)
-        smallA = Fbo(max(2, width / 8), max(2, height / 8)); smallB = Fbo(max(2, width / 8), max(2, height / 8))
+        val f = hdrOutput
+        baseA = Fbo(width, height, f); baseB = Fbo(width, height, f)
+        layerA = Fbo(width, height, f); layerB = Fbo(width, height, f); layerC = Fbo(width, height, f)
+        smallA = Fbo(max(2, width / 8), max(2, height / 8), f); smallB = Fbo(max(2, width / 8), max(2, height / 8), f)
         clearTextures() // text and captions are drawn at the render size
     }
 
@@ -273,7 +304,7 @@ class Compositor(private val context: Context) {
             try {
                 // Reversed clips play from a cache of decoded frames instead of seeking for every frame.
                 videos[c.id] = if (c.reversed && !c.freeze) ReverseVideoSource(context, m, frameHandler, max(width, height))
-                else VideoSource(context, m, frameHandler)
+                else VideoSource(context, m, frameHandler, toneMapHdr = !hdrOutput)
                 videoKeys[c.id] = sourceKey(c)
             } catch (e: Exception) {
                 android.util.Log.w("Compositor", "can't open ${m.uri}: $e")
@@ -338,7 +369,7 @@ class Compositor(private val context: Context) {
     // ---- per clip ----------------------------------------------------------------------------------
 
     /** What a clip draws with: texture, whether OES, natural size in render pixels, texture matrix input. */
-    private class Source(val tex: Int, val oes: Boolean, val w: Float, val h: Float, val rotation: Int, val oesMatrix: FloatArray?, val hdr: Int)
+    private class Source(val tex: Int, val oes: Boolean, val w: Float, val h: Float, val rotation: Int, val oesMatrix: FloatArray?, val hdr: Int, val y2y: Boolean = false)
 
     private class TextAnim(var dx: Float = 0f, var dy: Float = 0f, var scale: Float = 1f, var opacity: Float = 1f, var rotation: Float = 0f, var chars: Int = Int.MAX_VALUE)
 
@@ -424,7 +455,12 @@ class Compositor(private val context: Context) {
                 when (v) {
                     // Cached reverse frames are upright 2D textures already.
                     is ReverseVideoSource -> if (v.texture == 0) null else Source(v.texture, false, w.toFloat(), h.toFloat(), 0, null, hdr)
-                    is VideoSource -> Source(v.texture, true, w.toFloat(), h.toFloat(), rot, v.texMatrix, hdr)
+                    is VideoSource -> {
+                        val kind = if (m.hdr == "hlg") 1 else if (m.hdr.isNotEmpty()) 2 else 0
+                        if (hdrOutput && kind > 0 && !v.decoderToneMaps && y2yProgram() != null)
+                            Source(v.texture, true, w.toFloat(), h.toFloat(), rot, v.texMatrix, kind, y2y = true)
+                        else Source(v.texture, true, w.toFloat(), h.toFloat(), rot, v.texMatrix, hdr)
+                    }
                     else -> null
                 }
             }
@@ -485,7 +521,11 @@ class Compositor(private val context: Context) {
             cxs = (cx - bw / 2f).roundToInt() + bw / 2f
             cys = (cy - bh / 2f).roundToInt() + bh / 2f
         }
-        val p = if (s.oes) progLayerOes else progLayer2d
+        val p = when {
+            s.y2y -> progLayerY2Y!!
+            s.oes -> progLayerOes
+            else -> progLayer2d
+        }
         target.bind()
         if (blend) {
             GLES30.glEnable(GLES30.GL_BLEND)
@@ -514,6 +554,7 @@ class Compositor(private val context: Context) {
     }
 
     private fun setLook(p: Prog, c: Clip, local: Long, plain: Boolean, aspect: Float) {
+        p.i("u_outHdr", if (hdrOutput) 1 else 0)
         val a = if (plain) FloatArray(13) else adjustOf(c, local)
         p.f4("u_adj1", a[0], a[1], a[2], a[3])
         p.f4("u_adj2", a[4], a[5], a[6], a[7])
@@ -629,7 +670,7 @@ class Compositor(private val context: Context) {
         p.i("u_tex", 0)
         p.f("u_opacity", 1f)
         setLook(p, c.copy(chromaKey = null), local, false, width.toFloat() / height)
-        p.i("u_hdr", 0)
+        p.i("u_hdr", 3) // the base is already in the working space
         p.f("u_time", local / 1e6f)
         drawQuad()
     }
@@ -638,7 +679,11 @@ class Compositor(private val context: Context) {
         val canvas = project.canvas
         val base = baseA!!
         when (canvas.fill) {
-            CanvasFill.COLOR -> base.clear(((canvas.fillColor shr 16) and 255) / 255f, ((canvas.fillColor shr 8) and 255) / 255f, (canvas.fillColor and 255) / 255f, 1f)
+            CanvasFill.COLOR -> {
+                val rgb = floatArrayOf(((canvas.fillColor shr 16) and 255) / 255f, ((canvas.fillColor shr 8) and 255) / 255f, (canvas.fillColor and 255) / 255f)
+                val w = if (hdrOutput) sdrToHlg(rgb) else rgb
+                base.clear(w[0], w[1], w[2], 1f)
+            }
             CanvasFill.BLUR -> {
                 base.clear(0f, 0f, 0f, 1f)
                 val c = project.main.clips.lastOrNull { t >= it.startUs && t < it.endUs } ?: return
@@ -795,6 +840,7 @@ class Compositor(private val context: Context) {
         p.i("u_maskShape", 0)
         bindTex(1, GLES30.GL_TEXTURE_2D, dummyAlpha); p.i("u_alpha", 1); p.i("u_useAlpha", 0); p.m4("u_alphaMat", identity)
         p.i("u_hdr", 0)
+        p.i("u_outHdr", if (hdrOutput) 1 else 0)
         drawQuad()
         GLES30.glDisable(GLES30.GL_BLEND)
     }
@@ -836,6 +882,14 @@ class Compositor(private val context: Context) {
         return Bitmap.createBitmap(bmp, 0, 0, width, height, m, false).also { bmp.recycle() }
     }
 
+    /** CPU version of the shader's sdrToHlg, for clear colours. */
+    private fun sdrToHlg(c: FloatArray): FloatArray {
+        val lin = c.map { Math.pow(it.toDouble().coerceIn(0.0, 1.0), 2.4) }
+        val m = arrayOf(doubleArrayOf(0.6274, 0.3293, 0.0433), doubleArrayOf(0.0691, 0.9195, 0.0114), doubleArrayOf(0.0164, 0.0880, 0.8956))
+        fun oetf(e: Double) = if (e <= 1.0 / 12) Math.sqrt(3 * e) else 0.17883277 * Math.log(12 * e - 0.28466892) + 0.55991073
+        return FloatArray(3) { i -> oetf(max(0.0, m[i][0] * lin[0] + m[i][1] * lin[1] + m[i][2] * lin[2]) * 0.2647).toFloat() }
+    }
+
     /** Frees decoders of clips that are no longer in the project (call after edits). */
     fun prune() {
         val ids = project.tracks.flatMap { t -> t.clips.map { it.id } }.toHashSet()
@@ -866,7 +920,7 @@ class Compositor(private val context: Context) {
         luts.values.forEach { GLES30.glDeleteTextures(1, intArrayOf(it), 0) }
         luts.clear()
         listOf(baseA, baseB, layerA, layerB, layerC, smallA, smallB).forEach { it?.release() }
-        listOf(progLayerOes, progLayer2d, progEffect, progBlend, progTransition, progCopy, progOutput).forEach { GLES30.glDeleteProgram(it.id) }
+        listOfNotNull(progLayerOes, progLayer2d, progLayerY2Y, progEffect, progBlend, progTransition, progCopy, progOutput).forEach { GLES30.glDeleteProgram(it.id) }
         GLES30.glDeleteBuffers(1, intArrayOf(quad), 0)
         frameThread.quitSafely()
     }

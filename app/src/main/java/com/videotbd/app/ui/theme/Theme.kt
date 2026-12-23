@@ -20,11 +20,16 @@ object Palette {
     val Surface2 = Color(0xFF33373D)
     val Border = Color(0xFF3A3F46)
     val Text = Color(0xFFE6E9EC)
-    val Muted = Color(0xFF8B939C)
+    // Secondary text. Lightened from the desktop's 8B939C so body text keeps 4.5:1 on every surface
+    // (5.3:1 on Surface1, 4.6:1 on Surface2).
+    val Muted = Color(0xFF9AA2AB)
     val Accent = Color(0xFF2FB5A3)
     val AccentPressed = Color(0xFF1E8C80)
     val OnAccent = Color(0xFF0B1F1C)
-    val Danger = Color(0xFFE5534B)
+    // Destructive text and icons: 4.7:1 on Surface1 (dialogs), 5.5:1 on Bg1.
+    val Danger = Color(0xFFF07068)
+    // Destructive fills under white (the record button): the deeper desktop red.
+    val DangerFill = Color(0xFFE5534B)
 
     // Timeline clip colours (from the app icon).
     val ClipText = Color(0xFF8E7CF0)

@@ -44,7 +44,8 @@ uniform vec4 u_adj2;   // temperature, tint, highlights, shadows (-1..1)
 uniform vec4 u_adj3;   // vibrance, vignette, grain, fade (0..1 / -1..1)
 uniform mediump sampler3D u_lut;
 uniform float u_lutMix;
-uniform int u_hdr;     // 0 none, 1 HLG, 2 PQ (fallback when the decoder can't tone-map)
+uniform int u_hdr;     // source: 0 SDR, 1 HLG, 2 PQ, 3 already in the working space
+uniform int u_outHdr;  // 1: the working space is BT.2020 HLG signal (10-bit HDR export); 0: SDR
 uniform vec4 u_key;    // key colour rgb, enabled
 uniform vec4 u_keyP;   // tolerance, softness, spill, view matte
 uniform int u_maskShape; // 0 none, 1 linear, 2 mirror, 3 circle, 4 rectangle, 5 heart, 6 star
@@ -89,6 +90,30 @@ vec3 hdrToSdr(vec3 c, int kind) {
 }
 
 // The desktop keyer (Keyer.cpp): how much a colour looks like the screen, along the key's chroma direction.
+float hlgOetf(float e) { return e <= 1.0 / 12.0 ? sqrt(3.0 * e) : 0.17883277 * log(12.0 * e - 0.28466892) + 0.55991073; }
+// SDR (BT.709) into the HLG working space at the BT.2408 level: SDR white -> 75 % HLG signal.
+vec3 sdrToHlg(vec3 c) {
+    vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.4));
+    mat3 m709to2020 = mat3(0.6274, 0.0691, 0.0164, 0.3293, 0.9195, 0.0880, 0.0433, 0.0114, 0.8956);
+    vec3 scene = max(m709to2020 * lin, 0.0) * 0.2647;
+    return vec3(hlgOetf(scene.r), hlgOetf(scene.g), hlgOetf(scene.b));
+}
+// PQ into HLG (BT.2100 transcoding, 1000 nit HLG display): display light -> inverse OOTF -> HLG OETF.
+vec3 pqToHlg(vec3 c) {
+    vec3 rel = vec3(pqToRel(c.r), pqToRel(c.g), pqToRel(c.b)) * 203.0 / 1000.0;
+    vec3 scene = pow(clamp(rel, 0.0, 1.0), vec3(1.0 / 1.2));
+    return vec3(hlgOetf(scene.r), hlgOetf(scene.g), hlgOetf(scene.b));
+}
+vec3 toWorking(vec3 c, int kind) {
+    if (u_outHdr == 1) {
+        if (kind == 0) return sdrToHlg(c);
+        if (kind == 2) return pqToHlg(c);
+        return c; // HLG, or already HLG
+    }
+    if (kind == 1 || kind == 2) return hdrToSdr(c, kind);
+    return c;
+}
+
 vec2 chromaOf(vec3 c) { float y = dot(c, LUMA); return vec2((c.b - y) / 1.8556, (c.r - y) / 1.5748); }
 vec4 chromaKey(vec4 c) {
     vec2 kc = chromaOf(u_key.rgb);
@@ -188,7 +213,7 @@ float maskAlpha() {
 void main() {
     vec4 c = sampleSrc(v_uv);
     if (c.a > 0.0) c.rgb /= c.a;
-    if (u_hdr > 0) c.rgb = hdrToSdr(c.rgb, u_hdr);
+    c.rgb = toWorking(c.rgb, u_hdr);
     if (u_key.a > 0.5) {
         c = chromaKey(c);
         if (u_keyP.w > 0.5) { o = c; return; }
@@ -205,6 +230,18 @@ void main() {
 precision highp float;
 uniform samplerExternalOES u_tex;
 vec4 sampleSrc(vec2 uv) { return vec4(texture(u_tex, uv).rgb, 1.0); }
+$LAYER_BODY"""
+
+    /** HDR video read as raw 10-bit YUV (GL_EXT_YUV_target), so no driver tone-mapping: BT.2020 limited range to RGB signal. */
+    const val LAYER_FS_Y2Y = """#version 300 es
+#extension GL_EXT_YUV_target : require
+precision highp float;
+uniform __samplerExternal2DY2YEXT u_tex;
+vec4 sampleSrc(vec2 uv) {
+    vec3 yuv = texture(u_tex, uv).xyz;
+    const mat3 m = mat3(1.1689, 1.1689, 1.1689, 0.0, -0.1881, 2.1502, 1.6853, -0.6530, 0.0);
+    return vec4(clamp(m * (yuv - vec3(0.0625, 0.5, 0.5)), 0.0, 1.0), 1.0);
+}
 $LAYER_BODY"""
 
     const val LAYER_FS_2D = """#version 300 es

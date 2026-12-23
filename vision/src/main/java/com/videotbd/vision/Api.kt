@@ -3,6 +3,7 @@ package com.videotbd.vision
 import android.content.Context
 import com.videotbd.core.MediaItem
 import com.videotbd.core.Project
+import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.nio.ByteBuffer
 
@@ -11,7 +12,7 @@ import java.nio.ByteBuffer
  * Suspend functions work on background dispatchers; [onProgress] gets 0..1 and returns false to cancel
  * (then a CancellationException).
  *
- * Implementations: CutoutImpl.kt (MediaPipe selfie multiclass segmentation, 15 fps, 256 px masks),
+ * Implementations: CutoutImpl.kt (MediaPipe selfie multiclass segmentation, else the bundled selfie model, 15 fps, 256 px masks),
  * StabilizeImpl.kt (OpenCV LK + RANSAC trajectory, Gaussian path smoothing), ReframeImpl.kt (MediaPipe face /
  * object / saliency tracking to transform keyframes), TtsImpl.kt (system TextToSpeech + sherpa-onnx Piper voices).
  */
@@ -21,8 +22,49 @@ object Cutout {
     /** Analyses [media] and returns the cache key to store in Clip.cutout.maskCacheKey. Cached: a second call returns at once. */
     suspend fun analyze(context: Context, media: MediaItem, onProgress: (Float) -> Boolean): String = CutoutImpl.analyze(context, media, onProgress)
     fun isReady(context: Context, key: String): Boolean = key.isNotEmpty() && runCatching { MaskFile.file(context, key).exists() }.getOrDefault(false)
-    /** The key [analyze] would return for [media] (whether or not it is analysed yet). */
+    /** The key [analyze] returns for [media] with the better model (whether or not it is analysed yet); see [isLowQuality]. */
     fun keyFor(media: MediaItem): String = CutoutImpl.key(media)
+
+    /**
+     * The better segmentation model (selfie multiclass, 16 MB) is downloaded on first use. Until it is there,
+     * [analyze] uses the bundled selfie model (works offline) and starts the download in the background.
+     */
+    val betterModel: VisionModels.Model get() = VisionModels.SEGMENTER_MULTICLASS
+    fun betterModelState(context: Context): StateFlow<VisionModels.State> = VisionModels.state(context, betterModel)
+    /** The masks under [key] came from the fallback model: [analyze] returns new masks (a new key) once the better model is downloaded. */
+    fun isLowQuality(context: Context, key: String): Boolean = CutoutImpl.isLowQuality(key)
+}
+
+/**
+ * Vision models downloaded on first use (from Google's MediaPipe model storage, pinned by size and SHA-256)
+ * into filesDir/vision_models. The small face and selfie models stay bundled.
+ */
+object VisionModels {
+    data class Model(val id: String, val file: String, val url: String, val sizeBytes: Long, val sha256: String)
+
+    sealed interface State {
+        data object Missing : State
+        data class Downloading(val progress: Float) : State
+        data object Ready : State
+        data class Failed(val error: String) : State
+    }
+
+    /** Person segmentation with hair, skin and clothes classes (background removal). */
+    val SEGMENTER_MULTICLASS: Model get() = ModelStore.SEGMENTER_MULTICLASS
+    /** EfficientDet-Lite0 object detection (auto-reframe on non-face subjects). */
+    val OBJECT_DETECTOR: Model get() = ModelStore.OBJECT_DETECTOR
+    val all: List<Model> get() = ModelStore.all
+
+    fun file(context: Context, model: Model): File = ModelStore.file(context, model)
+    fun isDownloaded(context: Context, model: Model): Boolean = ModelStore.isDownloaded(context, model)
+    fun state(context: Context, model: Model): StateFlow<State> = ModelStore.state(context, model)
+    /** Downloads (or resumes) [model], checking its SHA-256; returns at once when it is there. Throws an IOException on failure. */
+    suspend fun download(context: Context, model: Model, onProgress: (Float) -> Boolean = { true }): File = ModelStore.download(context, model, onProgress)
+    /** Starts a background download when the model is missing and the phone is online; true if one is running. */
+    fun downloadInBackground(context: Context, model: Model): Boolean = ModelStore.downloadInBackground(context, model)
+    /** Stops a background download (the partial file is kept and resumed later). */
+    fun cancel(model: Model): Unit = ModelStore.cancel(model)
+    fun delete(context: Context, model: Model): Unit = ModelStore.delete(context, model)
 }
 
 /** Reads cached cutout masks; used by the compositor on its GL thread (no GL calls inside). */

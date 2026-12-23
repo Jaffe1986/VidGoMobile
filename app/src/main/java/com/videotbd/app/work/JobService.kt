@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -17,9 +18,11 @@ import androidx.lifecycle.lifecycleScope
 import com.videotbd.app.MainActivity
 import com.videotbd.app.R
 import com.videotbd.app.VideoTbdApp
+import com.videotbd.engine.Thermal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -52,6 +55,7 @@ class JobService : LifecycleService() {
     @Volatile private var cancelled = false
     private var lastNotified = -1
     private var lastNotifyMs = 0L
+    private var lastProgress = 0f
 
     private class Pending(val id: String, val title: String, val kind: String, val block: suspend (Progress) -> Any?)
 
@@ -78,9 +82,17 @@ class JobService : LifecycleService() {
         }
         val wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VidGO:job").apply { acquire(6 * 60 * 60 * 1000L) }
         _state.value = JobState.Running(p.id, p.title, p.kind, 0f)
+        Thermal.init(this)
+        lastProgress = 0f
         job = lifecycleScope.launch(Dispatchers.Default) {
             val result = try {
-                val r = p.block(Progress { f -> onProgress(p, f); !cancelled })
+                // A heavy AI job waits for a hot phone to cool before it starts.
+                if (pausesWhenHot(p.kind) && Thermal.isHot) {
+                    setPaused(p, true)
+                    while (Thermal.isHot && !cancelled) delay(HOT_POLL_MS)
+                    setPaused(p, false)
+                }
+                val r = p.block(Progress { f -> onProgress(p, f); waitWhileHot(p); !cancelled })
                 if (cancelled) JobState.Cancelled(p.id, p.title, p.kind) else JobState.Done(p.id, p.title, p.kind, r)
             } catch (e: CancellationException) {
                 JobState.Cancelled(p.id, p.title, p.kind)
@@ -113,16 +125,43 @@ class JobService : LifecycleService() {
         return START_NOT_STICKY
     }
 
+    /**
+     * Called from a job's progress callback (between chunks of its work): a heavy AI job blocks here while the
+     * phone is SEVERE or hotter, so it stops loading the CPU until it cools, then carries on. Export is not
+     * paused (the exporter slows itself, see Thermal.exportPauseMs), nor are downloads.
+     */
+    private fun waitWhileHot(p: Pending) {
+        if (!pausesWhenHot(p.kind) || !Thermal.isHot || cancelled) return
+        if (Looper.myLooper() == Looper.getMainLooper()) return
+        setPaused(p, true)
+        try {
+            while (Thermal.isHot && !cancelled) Thread.sleep(HOT_POLL_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        setPaused(p, false)
+    }
+
+    private fun setPaused(p: Pending, paused: Boolean) {
+        val cur = _state.value
+        val detail = if (paused) HOT_TEXT else ""
+        if (cur is JobState.Running && cur.id == p.id) _state.value = cur.copy(detail = detail)
+        lastNotifyMs = System.currentTimeMillis()
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(p, lastProgress, if (paused) HOT_TEXT else null))
+    }
+
     private fun onProgress(p: Pending, f: Float) {
         val cur = _state.value
         val clamped = f.coerceIn(0f, 1f)
+        lastProgress = clamped
         if (cur is JobState.Running && cur.id == p.id) _state.value = cur.copy(progress = clamped)
         val pct = (clamped * 100).roundToInt()
         val now = System.currentTimeMillis()
         if (pct != lastNotified && now - lastNotifyMs > 400) {
             lastNotified = pct
             lastNotifyMs = now
-            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(p, clamped))
+            val text = if (p.kind == KIND_EXPORT && Thermal.isHot) "${pct} % · slowed, phone is hot" else null
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(p, clamped, text))
         }
     }
 
@@ -131,7 +170,7 @@ class JobService : LifecycleService() {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    private fun notification(p: Pending, f: Float): Notification {
+    private fun notification(p: Pending, f: Float, text: String? = null): Notification {
         val cancel = PendingIntent.getService(
             this, 1, Intent(this, JobService::class.java).setAction(ACTION_CANCEL),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -139,7 +178,7 @@ class JobService : LifecycleService() {
         return NotificationCompat.Builder(this, VideoTbdApp.JOBS_CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(p.title)
-            .setContentText("${(f * 100).roundToInt()} %")
+            .setContentText(text ?: "${(f * 100).roundToInt()} %")
             .setProgress(1000, (f * 1000).roundToInt(), f <= 0f)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -173,6 +212,12 @@ class JobService : LifecycleService() {
         private const val ACTION_CANCEL = "com.videotbd.app.CANCEL_JOB"
         private const val NOTIFICATION_ID = 41
         private const val DONE_ID = 42
+        private const val HOT_POLL_MS = 2_000L
+        const val HOT_TEXT = "Paused — phone is hot"
+        private const val KIND_EXPORT = "export"
+
+        /** Jobs that pause on a hot phone: the on-device AI work. Export only slows; downloads carry on. */
+        fun pausesWhenHot(kind: String): Boolean = kind != KIND_EXPORT && kind != "model" && kind != "voice"
         private var pending: Pending? = null
         private val _state = MutableStateFlow<JobState?>(null)
         val state: StateFlow<JobState?> = _state

@@ -47,3 +47,17 @@ fun formatSpeed(s: Float): String = when {
     abs(s - s.roundToLong()) < 0.01f -> "%.1fx".format(s)
     else -> "%.2fx".format(s).replace("0x", "x")
 }
+
+/** A time for screen readers, matching [formatTime]'s tenths: "3.5 seconds", "1 minute 2 seconds". */
+fun spokenTime(us: Long): String {
+    val tenths = us.coerceAtLeast(0) / 100_000
+    val m = tenths / 600
+    val t = tenths % 600
+    val s = if (t % 10 == 0L) "${t / 10}" else "%d.%d".format(t / 10, t % 10)
+    val sec = "$s second${if (s == "1") "" else "s"}"
+    return when {
+        m == 0L -> sec
+        t == 0L -> "$m minute${if (m == 1L) "" else "s"}"
+        else -> "$m minute${if (m == 1L) "" else "s"} $sec"
+    }
+}

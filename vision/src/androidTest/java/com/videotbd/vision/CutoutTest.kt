@@ -12,6 +12,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -30,7 +31,18 @@ class CutoutTest {
         }
     }
 
-    private fun clearCache(media: MediaItem) = File(context.filesDir, "cutout/" + Cutout.keyFor(media)).delete()
+    private fun clearCache(media: MediaItem) {
+        File(context.filesDir, "cutout/" + Cutout.keyFor(media)).delete()
+        File(context.filesDir, "cutout/" + CutoutImpl.lowKey(media)).delete()
+    }
+
+    /** The quality checks below are for the multiclass model, downloaded on first use. */
+    @Before
+    fun betterModel(): Unit = runBlocking {
+        CutoutImpl.model = null
+        ModelStore.autoDownload = true
+        VisionModels.download(context, VisionModels.SEGMENTER_MULTICLASS)
+    }
 
     @Test
     fun videoMasksHaveSizeAndReadFast(): Unit = runBlocking {
@@ -81,7 +93,8 @@ class CutoutTest {
         val media = circleVideo("speed.mp4", 1920, 1080, 150)
         val seconds = media.durationUs / 1e6
         val ratios = HashMap<String, Double>()
-        for (model in listOf(PersonSegmenter.MODEL_MULTICLASS, PersonSegmenter.MODEL_SELFIE)) {
+        val multi = VisionModels.file(context, VisionModels.SEGMENTER_MULTICLASS).path
+        for (model in listOf(multi, PersonSegmenter.MODEL_SELFIE)) {
             CutoutImpl.model = model
             clearCache(media)
             val t = System.nanoTime()
@@ -90,9 +103,9 @@ class CutoutTest {
             Log.i(TAG, "cutout speed ${model.substringAfterLast('/')}: %.2f s for %.1f s of 1080p30 = %.1fx real time".format(el, seconds, seconds / el))
             ratios[model] = seconds / el
         }
-        CutoutImpl.model = PersonSegmenter.MODEL_MULTICLASS
+        CutoutImpl.model = null
         clearCache(media)
-        val r = ratios[PersonSegmenter.MODEL_MULTICLASS]!!
+        val r = ratios[multi]!!
         assertTrue("slower than 2x real time: $r", r >= 2.0)
     }
 

@@ -38,7 +38,8 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.core.ktx)
 
-    // Segmentation, face and object detection (models bundled in src/main/assets/vision).
+    // Segmentation, face and object detection (small models bundled in src/main/assets/vision; the big ones
+    // are downloaded on first use, see ModelStore.kt).
     implementation(libs.mediapipe.tasks.vision)
     // Feature tracking and motion estimation for stabilization.
     implementation(libs.opencv.android)

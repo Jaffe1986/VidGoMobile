@@ -49,3 +49,6 @@ androidx-test-ext = { group = "androidx.test.ext", name = "junit", version.ref =
 mediapipe-tasks-vision = { group = "com.google.mediapipe", name = "tasks-vision", version = "1.5.0" }
 opencv-android = { group = "org.opencv", name = "opencv", version = "4.14.0" }
 commons-compress = { group = "org.apache.commons", name = "commons-compress", version = "1.28.0" }
+# Compose UI tests (appended by the accessibility pass; versions from the Compose BOM).
+compose-ui-test-junit4 = { group = "androidx.compose.ui", name = "ui-test-junit4" }
+compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-test-manifest" }

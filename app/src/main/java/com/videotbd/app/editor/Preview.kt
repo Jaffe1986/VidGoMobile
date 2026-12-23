@@ -35,6 +35,14 @@ import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -197,7 +205,19 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
 
         // Overlay: fallback picture (while the engine can't render), selection box, guides.
         Canvas(
-            Modifier.fillMaxSize().clipToBounds().pointerInput(interactive) {
+            Modifier.fillMaxSize().clipToBounds()
+                .semantics {
+                    contentDescription = "Video preview"
+                    if (!interactive) onClick(if (vm.playing.value) "Pause" else "Play") { vm.togglePlay(); true }
+                    if (eyedropper != null) customActions = listOf(CustomAccessibilityAction("Pick the colour at the centre") {
+                        val bmp = vm.eyedropper.value ?: return@CustomAccessibilityAction false
+                        val color = bmp.getPixel(bmp.width / 2, bmp.height / 2) or 0xFF000000.toInt()
+                        vm.editClip { c -> c.copy(chromaKey = (c.chromaKey ?: ChromaKey()).copy(color = color)) }
+                        vm.eyedropper.value = null
+                        true
+                    })
+                }
+                .pointerInput(interactive) {
                 if (!interactive) {
                     awaitEachGesture {
                         val d = awaitFirstDown()
@@ -375,6 +395,8 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
             }
         }
 
+        if (interactive) SelectionNode(vm, project, left, top, vw, vh, measurer, density, Modifier.align(Alignment.TopStart))
+
         if (eyedropper != null) {
             Text(
                 "Tap the colour to remove", color = Color.White, fontSize = 13.sp,
@@ -382,6 +404,68 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
             )
         }
     }
+}
+
+/**
+ * For TalkBack: the selected layer's box as a node, with actions that nudge it (2 % of the frame), scale it
+ * (10 points) and rotate it (15 degrees), each one undo step, keyframed when the property is animated.
+ */
+@Composable
+private fun SelectionNode(vm: EditorViewModel, project: Project, left: Float, top: Float, vw: Float, vh: Float, measurer: TextMeasurer, density: Density, modifier: Modifier) {
+    val playhead by vm.playhead.collectAsState()
+    val selection by vm.selection.collectAsState()
+    val sel = (selection as? Selection.ClipSel)?.let { project.clipById(it.id) } ?: return
+    if (playhead < sel.startUs || playhead >= sel.endUs || !sel.hasPicture || sel.kind == ClipKind.ADJUSTMENT) return
+    val lt = (playhead - sel.startUs).coerceIn(0, sel.durationUs)
+    val box = layerBox(project, sel, lt, vw, vh, measurer, density) ?: return
+    val pts = listOf(box.corner(-1f, -1f), box.corner(1f, -1f), box.corner(1f, 1f), box.corner(-1f, 1f))
+    val l = pts.minOf { it.x }.coerceIn(0f, vw)
+    val r = pts.maxOf { it.x }.coerceIn(0f, vw)
+    val t = pts.minOf { it.y }.coerceIn(0f, vh)
+    val b = pts.maxOf { it.y }.coerceIn(0f, vh)
+    if (r - l < 1f || b - t < 1f) return
+    val tr = sel.transform
+    val id = sel.id
+
+    fun change(dx: Float = 0f, dy: Float = 0f, ds: Float = 0f, dr: Float = 0f): Boolean {
+        val c = vm.current?.clipById(id) ?: return false
+        val at = vm.localTime(c)
+        vm.pause()
+        vm.edit { pr ->
+            TimelineEdit.updateClip(pr, id) { cl ->
+                val x = cl.transform
+                cl.copy(transform = x.copy(
+                    x = if (dx != 0f) Keyframes.set(x.x, at, x.x.at(at) + dx) else x.x,
+                    y = if (dy != 0f) Keyframes.set(x.y, at, x.y.at(at) + dy) else x.y,
+                    scale = if (ds != 0f) Keyframes.set(x.scale, at, (x.scale.at(at) + ds).coerceIn(0.05f, 20f)) else x.scale,
+                    rotation = if (dr != 0f) Keyframes.set(x.rotation, at, (x.rotation.at(at) + dr).let { v -> ((v + 180f) % 360f + 360f) % 360f - 180f }) else x.rotation,
+                ))
+            }
+        }
+        return true
+    }
+
+    val kind = when (sel.kind) { ClipKind.TEXT -> "text"; ClipKind.STICKER -> "sticker"; ClipKind.IMAGE -> "photo"; ClipKind.COLOR -> "colour"; else -> "video" }
+    val wDp = with(density) { (r - l).toDp() }
+    val hDp = with(density) { (b - t).toDp() }
+    androidx.compose.foundation.layout.Box(
+        modifier.offset { IntOffset((left + l).roundToInt(), (top + t).roundToInt()) }.size(wDp, hDp).semantics {
+            role = Role.Button
+            contentDescription = "Selected $kind layer"
+            stateDescription = "position %.0f%%, %.0f%%, scale %.0f%%, rotation %.0f degrees".format(tr.x.at(lt) * 100, tr.y.at(lt) * 100, tr.scale.at(lt) * 100, tr.rotation.at(lt))
+            if (sel.kind == ClipKind.TEXT) onClick("Edit text") { vm.openPanel(Panel.Text(0)); true }
+            customActions = listOf(
+                CustomAccessibilityAction("Nudge left") { change(dx = -0.02f) },
+                CustomAccessibilityAction("Nudge right") { change(dx = 0.02f) },
+                CustomAccessibilityAction("Nudge up") { change(dy = -0.02f) },
+                CustomAccessibilityAction("Nudge down") { change(dy = 0.02f) },
+                CustomAccessibilityAction("Scale up 10 percent") { change(ds = 0.1f) },
+                CustomAccessibilityAction("Scale down 10 percent") { change(ds = -0.1f) },
+                CustomAccessibilityAction("Rotate 15 degrees clockwise") { change(dr = 15f) },
+                CustomAccessibilityAction("Rotate 15 degrees counterclockwise") { change(dr = -15f) },
+            )
+        },
+    )
 }
 
 /** Waits for the pointer to go up (true: a tap) or move past the slop (false: a drag). */

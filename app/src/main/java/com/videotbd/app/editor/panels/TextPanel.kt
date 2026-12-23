@@ -29,6 +29,14 @@ import androidx.compose.material.icons.filled.FormatAlignRight
 import androidx.compose.material.icons.filled.FormatBold
 import androidx.compose.material.icons.filled.FormatItalic
 import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -141,8 +149,8 @@ private fun FontTab(s: TextStyle, apply: ((TextStyle) -> TextStyle) -> Unit) {
     var version by remember { mutableIntStateOf(0) }
     val imported = remember(version) { fontDir(ctx).listFiles()?.filter { it.extension.lowercase() in setOf("ttf", "otf") }?.sortedBy { it.name } ?: emptyList() }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = { apply { it.copy(bold = !it.bold) } }) { Icon(Icons.Default.FormatBold, "Bold", tint = if (s.bold) Palette.Accent else Palette.Text) }
-        IconButton(onClick = { apply { it.copy(italic = !it.italic) } }) { Icon(Icons.Default.FormatItalic, "Italic", tint = if (s.italic) Palette.Accent else Palette.Text) }
+        IconToggleButton(checked = s.bold, onCheckedChange = { on -> apply { it.copy(bold = on) } }) { Icon(Icons.Default.FormatBold, "Bold", tint = if (s.bold) Palette.Accent else Palette.Text) }
+        IconToggleButton(checked = s.italic, onCheckedChange = { on -> apply { it.copy(italic = on) } }) { Icon(Icons.Default.FormatItalic, "Italic", tint = if (s.italic) Palette.Accent else Palette.Text) }
         Spacer(Modifier.weight(1f))
         GhostButton("Import font", icon = Icons.Default.Add, onClick = {
             // Font files are often typed application/octet-stream by downloads: accept any file, check the extension.
@@ -171,7 +179,7 @@ private fun FontTab(s: TextStyle, apply: ((TextStyle) -> TextStyle) -> Unit) {
 
 @Composable
 private fun FontRow(label: String, family: FontFamily, selected: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(48.dp).clickable(onClick = onClick).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, fontFamily = family, fontSize = 18.sp, color = if (selected) Palette.Accent else Palette.Text, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
         if (selected) Icon(Icons.Default.Check, null, tint = Palette.Accent)
     }
@@ -184,7 +192,7 @@ private fun StyleTab(s: TextStyle, set: ((TextStyle) -> TextStyle) -> Unit, seal
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         sections.forEachIndexed { i, n ->
             Text(n, color = if (i == section) Palette.Text else Palette.Muted, fontWeight = if (i == section) FontWeight.SemiBold else FontWeight.Normal, fontSize = 14.sp,
-                modifier = Modifier.clickable { section = i; seal() }.padding(vertical = 6.dp))
+                modifier = Modifier.selectable(i == section, role = Role.Tab) { section = i; seal() }.minimumInteractiveComponentSize().padding(vertical = 6.dp))
         }
     }
     Scroll {
@@ -223,9 +231,10 @@ private fun StyleTab(s: TextStyle, set: ((TextStyle) -> TextStyle) -> Unit, seal
             else -> {
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for ((a, icon) in listOf(TextAlign.LEFT to Icons.Default.FormatAlignLeft, TextAlign.CENTER to Icons.Default.FormatAlignCenter, TextAlign.RIGHT to Icons.Default.FormatAlignRight)) {
-                        Box(Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).background(if (s.align == a) Palette.Accent.copy(alpha = 0.2f) else Palette.Surface1)
-                            .clickable { set { it.copy(align = a) }; seal() }, contentAlignment = Alignment.Center) {
-                            Icon(icon, null, tint = if (s.align == a) Palette.Accent else Palette.Text)
+                        val name = when (a) { TextAlign.LEFT -> "Align left"; TextAlign.CENTER -> "Align centre"; TextAlign.RIGHT -> "Align right" }
+                        Box(Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)).background(if (s.align == a) Palette.Accent.copy(alpha = 0.2f) else Palette.Surface1)
+                            .selectable(s.align == a, role = Role.RadioButton) { set { it.copy(align = a) }; seal() }, contentAlignment = Alignment.Center) {
+                            Icon(icon, name, tint = if (s.align == a) Palette.Accent else Palette.Text)
                         }
                     }
                 }
@@ -258,8 +267,9 @@ private fun PresetsTab(s: TextStyle, apply: (TextStyle) -> Unit) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((name, st) in row) {
                     val sel = s.copy(text = "", animIn = "", animOut = "", animLoop = "", animInUs = 0, animOutUs = 0) == st.copy(text = "", animIn = "", animOut = "", animLoop = "", animInUs = 0, animOutUs = 0)
-                    Column(Modifier.weight(1f).padding(vertical = 4.dp).clip(RoundedCornerShape(10.dp)).clickable { apply(st) }, horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(Modifier.fillMaxWidth().height(52.dp).background(Color(0xFF3A4048), RoundedCornerShape(10.dp)).border(if (sel) 2.dp else 0.dp, if (sel) Palette.Accent else Color.Transparent, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+                    Column(Modifier.weight(1f).padding(vertical = 4.dp).clip(RoundedCornerShape(10.dp)).selectable(sel, role = Role.RadioButton) { apply(st) }, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(Modifier.fillMaxWidth().height(52.dp).background(Color(0xFF3A4048), RoundedCornerShape(10.dp)).border(if (sel) 2.dp else 0.dp, if (sel) Palette.Accent else Color.Transparent, RoundedCornerShape(10.dp))
+                            .clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
                             PresetSample(st)
                         }
                         Text(name, fontSize = 11.sp, color = if (sel) Palette.Accent else Palette.Text, modifier = Modifier.padding(top = 3.dp))

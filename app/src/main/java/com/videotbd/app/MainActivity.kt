@@ -75,5 +75,7 @@ private fun AppRoot() {
                 Text(data.visuals.message)
             }
         }
+        // Background job progress for screen readers (polite live region, above every screen).
+        com.videotbd.app.editor.JobAnnouncer(Modifier.align(Alignment.TopCenter).statusBarsPadding())
     }
 }

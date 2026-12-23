@@ -4,6 +4,24 @@ import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.key
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.traversalIndex
+import androidx.compose.ui.unit.IntRect
+import com.videotbd.app.util.Errors
+import com.videotbd.app.util.spokenTime
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxSize
@@ -250,381 +268,649 @@ fun Timeline(
         }
     }
 
-    Canvas(
-        modifier
-            .fillMaxSize()
-            .onSizeChanged { viewHeight = it.height.toFloat() }
-            .pointerInput(Unit) {
-                val touchSlop = viewConfiguration.touchSlop
-                val longPress = viewConfiguration.longPressTimeoutMillis
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    flingJob?.cancel()
-                    val w = size.width.toFloat()
-                    val hit = hitTest(down.position, w)
-                    val p0 = projectState.value
+    var viewWidth by remember { mutableFloatStateOf(0f) }
+    Box(modifier.semantics { isTraversalGroup = true }) {
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .onSizeChanged { viewHeight = it.height.toFloat(); viewWidth = it.width.toFloat() }
+                .pointerInput(Unit) {
+                    val touchSlop = viewConfiguration.touchSlop
+                    val longPress = viewConfiguration.longPressTimeoutMillis
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        flingJob?.cancel()
+                        val w = size.width.toFloat()
+                        val hit = hitTest(down.position, w)
+                        val p0 = projectState.value
 
-                    // ---- trimming --------------------------------------------------------------------
-                    if (hit is Hit.Trim) {
-                        down.consume()
-                        vm.pause()
-                        val base = p0
-                        val c0 = base.clipById(hit.clipId) ?: return@awaitEachGesture
-                        val isMain = base.trackOf(c0.id)?.kind == TrackKind.MAIN
-                        val ref = playheadState.value
-                        val targets = Snap.targets(base, ref, c0.id)
-                        var lastSnap: Long? = null
-                        var applied = 0L
-                        trim = TrimState(c0.id, hit.start, ref, 0f, isMain)
-                        haptics.tick()
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!ch.pressed) break
-                            ch.consume()
-                            var d = ((ch.position.x - down.position.x) / pxPerUs).toLong()
-                            val edge = if (hit.start) c0.startUs + d else c0.endUs + d
-                            val tol = (10 * dp / pxPerUs).toLong()
-                            val s = Snap.snap(edge, targets, tol)
-                            if (s != null) d = s - (if (hit.start) c0.startUs else c0.endUs)
-                            if (s != lastSnap) {
-                                if (s != null) haptics.tick()
-                                lastSnap = s
+                        // ---- trimming --------------------------------------------------------------------
+                        if (hit is Hit.Trim) {
+                            down.consume()
+                            vm.pause()
+                            val base = p0
+                            val c0 = base.clipById(hit.clipId) ?: return@awaitEachGesture
+                            val isMain = base.trackOf(c0.id)?.kind == TrackKind.MAIN
+                            val ref = playheadState.value
+                            val targets = Snap.targets(base, ref, c0.id)
+                            var lastSnap: Long? = null
+                            var applied = 0L
+                            trim = TrimState(c0.id, hit.start, ref, 0f, isMain)
+                            haptics.tick()
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!ch.pressed) break
+                                ch.consume()
+                                var d = ((ch.position.x - down.position.x) / pxPerUs).toLong()
+                                val edge = if (hit.start) c0.startUs + d else c0.endUs + d
+                                val tol = (10 * dp / pxPerUs).toLong()
+                                val s = Snap.snap(edge, targets, tol)
+                                if (s != null) d = s - (if (hit.start) c0.startUs else c0.endUs)
+                                if (s != lastSnap) {
+                                    if (s != null) haptics.tick()
+                                    lastSnap = s
+                                }
+                                snapLineUs = s
+                                val dd = d
+                                vm.edit("trim-${c0.id}") { if (hit.start) TimelineEdit.trimStart(base, c0.id, dd) else TimelineEdit.trimEnd(base, c0.id, dd) }
+                                val now = vm.current?.clipById(c0.id) ?: break
+                                applied = if (hit.start) c0.durationUs - now.durationUs else now.durationUs - c0.durationUs
+                                trim = TrimState(c0.id, hit.start, ref, if (hit.start && isMain) applied * pxPerUs else 0f, isMain)
+                                // Show the edge frame.
+                                val previewAt = if (hit.start) now.startUs else (now.endUs - 30_000).coerceAtLeast(now.startUs)
+                                vm.player.seekTo(previewAt, false)
                             }
-                            snapLineUs = s
-                            val dd = d
-                            vm.edit("trim-${c0.id}") { if (hit.start) TimelineEdit.trimStart(base, c0.id, dd) else TimelineEdit.trimEnd(base, c0.id, dd) }
-                            val now = vm.current?.clipById(c0.id) ?: break
-                            applied = if (hit.start) c0.durationUs - now.durationUs else now.durationUs - c0.durationUs
-                            trim = TrimState(c0.id, hit.start, ref, if (hit.start && isMain) applied * pxPerUs else 0f, isMain)
-                            // Show the edge frame.
-                            val previewAt = if (hit.start) now.startUs else (now.endUs - 30_000).coerceAtLeast(now.startUs)
-                            vm.player.seekTo(previewAt, false)
+                            vm.seal()
+                            snapLineUs = null
+                            trim = null
+                            val endRef = if (hit.start && isMain) ref - applied else ref
+                            vm.seek(endRef, true)
+                            return@awaitEachGesture
                         }
-                        vm.seal()
-                        snapLineUs = null
-                        trim = null
-                        val endRef = if (hit.start && isMain) ref - applied else ref
-                        vm.seek(endRef, true)
-                        return@awaitEachGesture
-                    }
 
-                    // ---- decide: tap, drag, pinch or long-press ---------------------------------------
-                    val vt = VelocityTracker()
-                    vt.addPosition(down.uptimeMillis, down.position)
-                    var mode = 0 // 1 tap, 2 drag, 3 pinch
-                    var lastEvent: PointerEvent? = null
-                    val decided = withTimeoutOrNull(longPress) {
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            lastEvent = ev
-                            if (ev.changes.count { it.pressed } >= 2) { mode = 3; break }
-                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: run { mode = 1; break }
-                            vt.addPosition(ch.uptimeMillis, ch.position)
-                            if (!ch.pressed) { mode = 1; break }
-                            if ((ch.position - down.position).getDistance() > touchSlop) { mode = 2; break }
-                        }
-                        true
-                    }
-                    if (decided == null) {
-                        // Long press.
-                        when {
-                            hit is Hit.ClipHit && hit.row.kind == RowKind.MAIN && p0.main.clips.size > 1 -> {
-                                haptics.long()
-                                vm.pause()
-                                val from = p0.main.clips.indexOfFirst { it.id == hit.clipId }
-                                val s = mainH + 6 * dp
-                                val anchor = down.position.x - from * s - mainH / 2
-                                reorder = ReorderState(from, anchor, down.position.x, from)
-                                vm.selectClip(hit.clipId)
-                                while (true) {
-                                    val ev = awaitPointerEvent()
-                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!ch.pressed) break
-                                    ch.consume()
-                                    val r = reorder ?: break
-                                    val n = p0.main.clips.size
-                                    val t = ((ch.position.x - mainH / 2 - r.anchorX) / s).roundToInt().coerceIn(0, n - 1)
-                                    if (t != r.target) haptics.tick()
-                                    reorder = r.copy(fingerX = ch.position.x, target = t)
-                                }
-                                val r = reorder
-                                reorder = null
-                                if (r != null && r.target != r.from) {
-                                    vm.edit { TimelineEdit.reorderMain(it, r.from, r.target) }
-                                    haptics.confirm()
-                                }
-                                return@awaitEachGesture
+                        // ---- decide: tap, drag, pinch or long-press ---------------------------------------
+                        val vt = VelocityTracker()
+                        vt.addPosition(down.uptimeMillis, down.position)
+                        var mode = 0 // 1 tap, 2 drag, 3 pinch
+                        var lastEvent: PointerEvent? = null
+                        val decided = withTimeoutOrNull(longPress) {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                lastEvent = ev
+                                if (ev.changes.count { it.pressed } >= 2) { mode = 3; break }
+                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: run { mode = 1; break }
+                                vt.addPosition(ch.uptimeMillis, ch.position)
+                                if (!ch.pressed) { mode = 1; break }
+                                if ((ch.position - down.position).getDistance() > touchSlop) { mode = 2; break }
                             }
-                            hit is Hit.ClipHit && hit.row.kind == RowKind.TRACK -> {
-                                haptics.long()
-                                vm.pause()
-                                val c = p0.clipById(hit.clipId) ?: return@awaitEachGesture
-                                vm.selectClip(c.id)
-                                val ref = playheadState.value
-                                val rs = rows(p0)
-                                val trackRows = rs.withIndex().filter { it.value.kind == RowKind.TRACK && it.value.track!!.kind == hit.row.track!!.kind }
-                                val targets = Snap.targets(p0, ref, c.id)
-                                var lastSnap: Long? = null
-                                move = MoveState(c.id, c.startUs, rs.indexOf(hit.row), down.position.y)
-                                while (true) {
-                                    val ev = awaitPointerEvent()
-                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (!ch.pressed) break
-                                    ch.consume()
-                                    var start = (c.startUs + (ch.position.x - down.position.x) / pxPerUs).toLong().coerceAtLeast(0)
-                                    val tol = (10 * dp / pxPerUs).toLong()
-                                    val sS = Snap.snap(start, targets, tol)
-                                    val sE = Snap.snap(start + c.durationUs, targets, tol)
-                                    val snapped = when {
-                                        sS != null && (sE == null || abs(sS - start) <= abs(sE - start - c.durationUs)) -> { start = sS; sS }
-                                        sE != null -> { start = sE - c.durationUs; sE }
-                                        else -> null
+                            true
+                        }
+                        if (decided == null) {
+                            // Long press.
+                            when {
+                                hit is Hit.ClipHit && hit.row.kind == RowKind.MAIN && p0.main.clips.size > 1 -> {
+                                    haptics.long()
+                                    vm.pause()
+                                    val from = p0.main.clips.indexOfFirst { it.id == hit.clipId }
+                                    val s = mainH + 6 * dp
+                                    val anchor = down.position.x - from * s - mainH / 2
+                                    reorder = ReorderState(from, anchor, down.position.x, from)
+                                    vm.selectClip(hit.clipId)
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) break
+                                        ch.consume()
+                                        val r = reorder ?: break
+                                        val n = p0.main.clips.size
+                                        val t = ((ch.position.x - mainH / 2 - r.anchorX) / s).roundToInt().coerceIn(0, n - 1)
+                                        if (t != r.target) haptics.tick()
+                                        reorder = r.copy(fingerX = ch.position.x, target = t)
                                     }
-                                    if (snapped != lastSnap) { if (snapped != null) haptics.tick(); lastSnap = snapped }
-                                    snapLineUs = snapped
-                                    val near = trackRows.minByOrNull { abs(it.value.centerY - ch.position.y) }
-                                    val ri = near?.index ?: rs.indexOf(hit.row)
-                                    if (ri != move?.rowIndex) haptics.tick()
-                                    move = MoveState(c.id, start.coerceAtLeast(0), ri, ch.position.y)
+                                    val r = reorder
+                                    reorder = null
+                                    if (r != null && r.target != r.from) {
+                                        vm.edit { TimelineEdit.reorderMain(it, r.from, r.target) }
+                                        haptics.confirm()
+                                    }
+                                    return@awaitEachGesture
                                 }
-                                val m = move
-                                move = null
-                                snapLineUs = null
-                                if (m != null) {
-                                    val trackId = rs.getOrNull(m.rowIndex)?.track?.id
-                                    vm.edit { TimelineEdit.moveOverlay(it, m.clipId, m.startUs, trackId).first }
+                                hit is Hit.ClipHit && hit.row.kind == RowKind.TRACK -> {
+                                    haptics.long()
+                                    vm.pause()
+                                    val c = p0.clipById(hit.clipId) ?: return@awaitEachGesture
+                                    vm.selectClip(c.id)
+                                    val ref = playheadState.value
+                                    val rs = rows(p0)
+                                    val trackRows = rs.withIndex().filter { it.value.kind == RowKind.TRACK && it.value.track!!.kind == hit.row.track!!.kind }
+                                    val targets = Snap.targets(p0, ref, c.id)
+                                    var lastSnap: Long? = null
+                                    move = MoveState(c.id, c.startUs, rs.indexOf(hit.row), down.position.y)
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) break
+                                        ch.consume()
+                                        var start = (c.startUs + (ch.position.x - down.position.x) / pxPerUs).toLong().coerceAtLeast(0)
+                                        val tol = (10 * dp / pxPerUs).toLong()
+                                        val sS = Snap.snap(start, targets, tol)
+                                        val sE = Snap.snap(start + c.durationUs, targets, tol)
+                                        val snapped = when {
+                                            sS != null && (sE == null || abs(sS - start) <= abs(sE - start - c.durationUs)) -> { start = sS; sS }
+                                            sE != null -> { start = sE - c.durationUs; sE }
+                                            else -> null
+                                        }
+                                        if (snapped != lastSnap) { if (snapped != null) haptics.tick(); lastSnap = snapped }
+                                        snapLineUs = snapped
+                                        val near = trackRows.minByOrNull { abs(it.value.centerY - ch.position.y) }
+                                        val ri = near?.index ?: rs.indexOf(hit.row)
+                                        if (ri != move?.rowIndex) haptics.tick()
+                                        move = MoveState(c.id, start.coerceAtLeast(0), ri, ch.position.y)
+                                    }
+                                    val m = move
+                                    move = null
+                                    snapLineUs = null
+                                    if (m != null) {
+                                        val trackId = rs.getOrNull(m.rowIndex)?.track?.id
+                                        vm.edit { TimelineEdit.moveOverlay(it, m.clipId, m.startUs, trackId).first }
+                                    }
+                                    return@awaitEachGesture
                                 }
-                                return@awaitEachGesture
+                                else -> mode = 2 // treat as a drag/scroll
                             }
-                            else -> mode = 2 // treat as a drag/scroll
                         }
-                    }
 
-                    if (mode == 1) {
-                        when (hit) {
-                            is Hit.Junction -> { vm.selectClip(null); vm.openPanel(Panel.Transition(hit.clipId)) }
-                            Hit.Plus -> onAddMain()
-                            Hit.AddAudio -> onAddAudio()
-                            is Hit.KeyDiamond -> { vm.pause(); vm.seek(hit.timeUs, true); haptics.tick() }
-                            is Hit.ClipHit -> {
-                                val cur = (selState.value as? Selection.ClipSel)?.id
-                                vm.selectClip(if (cur == hit.clipId) null else hit.clipId)
-                            }
-                            is Hit.CaptionHit -> {
-                                val cur = (selState.value as? Selection.CaptionSel)?.id
-                                vm.select(if (cur == hit.id) Selection.None else Selection.CaptionSel(hit.id))
-                                val cap = projectState.value.captions.firstOrNull { it.id == hit.id }
-                                if (cap != null && cur != hit.id) { vm.pause(); vm.seek(cap.startUs, true) }
-                            }
-                            else -> vm.selectClip(null)
-                        }
-                        return@awaitEachGesture
-                    }
-
-                    // ---- drag (scroll / vertical rows) and pinch ---------------------------------------
-                    vm.pause()
-                    var pinching = mode == 3
-                    var lastDist = 0f
-                    var axis = 0 // 1 horizontal, 2 vertical
-                    var prev = lastEvent?.changes?.firstOrNull { it.id == down.id }?.position ?: down.position
-                    if (!pinching) {
-                        val d = prev - down.position
-                        axis = if (abs(d.x) >= abs(d.y) || down.position.y < mainTop + mainH) 1 else 2
-                        // Apply what moved past the slop.
-                        if (axis == 1) vm.seek(playheadState.value - ((d.x) / pxPerUs).toLong(), false)
-                        else vScroll = (vScroll - d.y).coerceIn(0f, max(0f, contentHeight(projectState.value) - (size.height - mainTop - mainH - 10 * dp)))
-                    }
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        val pressed = ev.changes.filter { it.pressed }
-                        if (pressed.isEmpty()) break
-                        if (pressed.size >= 2) {
-                            val a = pressed[0].position
-                            val b = pressed[1].position
-                            val dist = hypot(a.x - b.x, a.y - b.y)
-                            if (!pinching || lastDist == 0f) { pinching = true; lastDist = dist; continue }
-                            val z = dist / lastDist
-                            lastDist = dist
-                            pxPerUs = (pxPerUs * z).coerceIn(minPxPerUs, maxPxPerUs)
-                            ev.changes.forEach { it.consume() }
-                            continue
-                        }
-                        if (pinching) {
-                            // One finger left after a pinch: keep it from jumping.
-                            pinching = false
-                            lastDist = 0f
-                            prev = pressed[0].position
-                            axis = 1
-                            continue
-                        }
-                        val ch = pressed.firstOrNull { it.id == down.id } ?: pressed[0]
-                        vt.addPosition(ch.uptimeMillis, ch.position)
-                        val delta = ch.position - prev
-                        prev = ch.position
-                        ch.consume()
-                        if (axis == 1) {
-                            vm.seek(playheadState.value - (delta.x / pxPerUs).toLong(), false)
-                        } else {
-                            val maxV = max(0f, contentHeight(projectState.value) - (size.height - mainTop - mainH - 10 * dp))
-                            vScroll = (vScroll - delta.y).coerceIn(0f, maxV)
-                        }
-                    }
-                    if (axis == 1 && !pinching) {
-                        val v = vt.calculateVelocity().x
-                        if (abs(v) > 300f) {
-                            flingJob = scope.launch {
-                                var last = 0f
-                                AnimationState(0f, -v).animateDecay(exponentialDecay(frictionMultiplier = 1.2f)) {
-                                    val dv = value - last
-                                    last = value
-                                    vm.seek(playheadState.value + (dv / pxPerUs).toLong(), false)
+                        if (mode == 1) {
+                            when (hit) {
+                                is Hit.Junction -> { vm.selectClip(null); vm.openPanel(Panel.Transition(hit.clipId)) }
+                                Hit.Plus -> onAddMain()
+                                Hit.AddAudio -> onAddAudio()
+                                is Hit.KeyDiamond -> { vm.pause(); vm.seek(hit.timeUs, true); haptics.tick() }
+                                is Hit.ClipHit -> {
+                                    val cur = (selState.value as? Selection.ClipSel)?.id
+                                    vm.selectClip(if (cur == hit.clipId) null else hit.clipId)
                                 }
-                                vm.seek(playheadState.value, true)
+                                is Hit.CaptionHit -> {
+                                    val cur = (selState.value as? Selection.CaptionSel)?.id
+                                    vm.select(if (cur == hit.id) Selection.None else Selection.CaptionSel(hit.id))
+                                    val cap = projectState.value.captions.firstOrNull { it.id == hit.id }
+                                    if (cap != null && cur != hit.id) { vm.pause(); vm.seek(cap.startUs, true) }
+                                }
+                                else -> vm.selectClip(null)
                             }
+                            return@awaitEachGesture
+                        }
+
+                        // ---- drag (scroll / vertical rows) and pinch ---------------------------------------
+                        vm.pause()
+                        var pinching = mode == 3
+                        var lastDist = 0f
+                        var axis = 0 // 1 horizontal, 2 vertical
+                        var prev = lastEvent?.changes?.firstOrNull { it.id == down.id }?.position ?: down.position
+                        if (!pinching) {
+                            val d = prev - down.position
+                            axis = if (abs(d.x) >= abs(d.y) || down.position.y < mainTop + mainH) 1 else 2
+                            // Apply what moved past the slop.
+                            if (axis == 1) vm.seek(playheadState.value - ((d.x) / pxPerUs).toLong(), false)
+                            else vScroll = (vScroll - d.y).coerceIn(0f, max(0f, contentHeight(projectState.value) - (size.height - mainTop - mainH - 10 * dp)))
+                        }
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val pressed = ev.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) break
+                            if (pressed.size >= 2) {
+                                val a = pressed[0].position
+                                val b = pressed[1].position
+                                val dist = hypot(a.x - b.x, a.y - b.y)
+                                if (!pinching || lastDist == 0f) { pinching = true; lastDist = dist; continue }
+                                val z = dist / lastDist
+                                lastDist = dist
+                                pxPerUs = (pxPerUs * z).coerceIn(minPxPerUs, maxPxPerUs)
+                                ev.changes.forEach { it.consume() }
+                                continue
+                            }
+                            if (pinching) {
+                                // One finger left after a pinch: keep it from jumping.
+                                pinching = false
+                                lastDist = 0f
+                                prev = pressed[0].position
+                                axis = 1
+                                continue
+                            }
+                            val ch = pressed.firstOrNull { it.id == down.id } ?: pressed[0]
+                            vt.addPosition(ch.uptimeMillis, ch.position)
+                            val delta = ch.position - prev
+                            prev = ch.position
+                            ch.consume()
+                            if (axis == 1) {
+                                vm.seek(playheadState.value - (delta.x / pxPerUs).toLong(), false)
+                            } else {
+                                val maxV = max(0f, contentHeight(projectState.value) - (size.height - mainTop - mainH - 10 * dp))
+                                vScroll = (vScroll - delta.y).coerceIn(0f, maxV)
+                            }
+                        }
+                        if (axis == 1 && !pinching) {
+                            val v = vt.calculateVelocity().x
+                            if (abs(v) > 300f) {
+                                flingJob = scope.launch {
+                                    var last = 0f
+                                    AnimationState(0f, -v).animateDecay(exponentialDecay(frictionMultiplier = 1.2f)) {
+                                        val dv = value - last
+                                        last = value
+                                        vm.seek(playheadState.value + (dv / pxPerUs).toLong(), false)
+                                    }
+                                    vm.seek(playheadState.value, true)
+                                }
+                            } else vm.seek(playheadState.value, true)
                         } else vm.seek(playheadState.value, true)
-                    } else vm.seek(playheadState.value, true)
-                }
-            },
-    ) {
-        // Reading these redraws when frames, peaks or the playhead change.
-        thumbVersion.intValue
-        waveVersion.intValue
-        val p = project
-        val w = size.width
-        val cx = w / 2
-        val tr = trim
-        val ref = tr?.refUs ?: playheadState.value
-        val offset = tr?.offsetPx ?: 0f
-        fun xOf(t: Long) = cx + (t - ref) * pxPerUs + offset
-        val tLeft = ref - (cx / pxPerUs).toLong() - 1_000_000
-        val tRight = ref + (cx / pxPerUs).toLong() + 1_000_000
-        val selId = (selection as? Selection.ClipSel)?.id
-        val selCap = (selection as? Selection.CaptionSel)?.id
-        val rs = rows(p)
-
-        drawRuler(this, ref, pxPerUs, cx, rulerH, offset, measurer, p.durationUs)
-
-        // ---- rows below the main track (scrolling, clipped) ----
-        clipRect(top = mainTop + mainH + 4 * dp) {
-            for ((ri, row) in rs.withIndex()) {
-                if (row.kind == RowKind.MAIN) continue
-                if (row.bottom < mainTop + mainH || row.top > size.height) continue
-                when (row.kind) {
-                    RowKind.TRACK -> for (c in row.track!!.clips) {
-                        if (c.endUs < tLeft || c.startUs > tRight) continue
-                        if (move?.clipId == c.id) continue
-                        val r = Rect(xOf(c.startUs), row.top, xOf(c.endUs), row.bottom)
-                        drawOverlayClip(this, vm, p, c, r, measurer, c.id == selId, pxPerUs, ref, cx)
                     }
-                    RowKind.CAPTIONS -> for (c in p.captions) {
-                        if (c.endUs < tLeft || c.startUs > tRight) continue
-                        val r = Rect(xOf(c.startUs) + 1 * dp, row.top, xOf(c.endUs) - 1 * dp, row.bottom)
-                        if (r.width < 1f) continue
-                        val sel = c.id == selCap
-                        drawRoundRect(Palette.Caption.copy(alpha = if (sel) 0.45f else 0.22f), r.topLeft, r.size, CornerRadius(6 * dp))
-                        if (sel) drawRoundRect(Color.White, r.topLeft, r.size, CornerRadius(6 * dp), style = Stroke(2 * dp))
-                        drawLabel(this, measurer, c.text.replace('\n', ' '), r, 12.sp, Palette.Text)
-                    }
-                    RowKind.ADD_AUDIO -> {
-                        val l = max(xOf(0), 0f)
-                        val r = Rect(l, row.top, w, row.bottom)
-                        drawRoundRect(Palette.Surface1, Offset(xOf(0), row.top), Size(max(w - xOf(0), 0f), row.height), CornerRadius(8 * dp))
-                        drawLabel(this, measurer, "+  Add audio", Rect(xOf(0) + 8 * dp, r.top, w, r.bottom), 13.sp, Palette.Muted)
-                    }
-                    RowKind.MAIN -> Unit
-                }
-                // Hover highlight while moving onto this row.
-                if (move != null && move!!.rowIndex == ri) drawRect(Palette.Accent.copy(alpha = 0.08f), Offset(0f, row.top - 2 * dp), Size(w, row.height + 4 * dp))
-            }
-            // The clip being moved.
-            move?.let { m ->
-                val c = p.clipById(m.clipId)
-                val row = rs.getOrNull(m.rowIndex)
-                if (c != null && row != null) {
-                    val r = Rect(xOf(m.startUs), row.top, xOf(m.startUs + c.durationUs), row.bottom)
-                    drawOverlayClip(this, vm, p, c, r, measurer, true, pxPerUs, ref, cx, alpha = 0.85f)
-                }
-            }
-        }
+                },
+        ) {
+            // Reading these redraws when frames, peaks or the playhead change.
+            thumbVersion.intValue
+            waveVersion.intValue
+            val p = project
+            val w = size.width
+            val cx = w / 2
+            val tr = trim
+            val ref = tr?.refUs ?: playheadState.value
+            val offset = tr?.offsetPx ?: 0f
+            fun xOf(t: Long) = cx + (t - ref) * pxPerUs + offset
+            val tLeft = ref - (cx / pxPerUs).toLong() - 1_000_000
+            val tRight = ref + (cx / pxPerUs).toLong() + 1_000_000
+            val selId = (selection as? Selection.ClipSel)?.id
+            val selCap = (selection as? Selection.CaptionSel)?.id
+            val rs = rows(p)
 
-        // ---- main track ----
-        val main = p.main.clips
-        val mainRow = rs.first()
-        val reo = reorder
-        if (reo == null) {
-            for ((i, c) in main.withIndex()) {
-                val (s, e) = mainVis(p, i)
-                if (e < tLeft || s > tRight) continue
-                val r = Rect(xOf(s) + 1 * dp, mainRow.top, xOf(e) - 1 * dp, mainRow.bottom)
-                drawMainClip(this, vm, p, c, r, mainH, pxPerUs, measurer)
-            }
-            // Junctions.
-            for (i in 1 until main.size) {
-                val jx = xOf(mainVis(p, i).first)
-                if (jx < -40 * dp || jx > w + 40 * dp) continue
-                drawJunction(this, Offset(jx, mainRow.centerY), main[i].transitionIn != null, dp)
-            }
-            // "+" after the last clip.
-            val endX = xOf(main.lastOrNull()?.endUs ?: 0)
-            val plus = Rect(endX + 14 * dp, mainRow.centerY - 20 * dp, endX + 54 * dp, mainRow.centerY + 20 * dp)
-            drawRoundRect(Color.White, plus.topLeft, plus.size, CornerRadius(8 * dp))
-            drawLine(Palette.Bg0, Offset(plus.center.x - 8 * dp, plus.center.y), Offset(plus.center.x + 8 * dp, plus.center.y), 2.5f * dp, StrokeCap.Round)
-            drawLine(Palette.Bg0, Offset(plus.center.x, plus.center.y - 8 * dp), Offset(plus.center.x, plus.center.y + 8 * dp), 2.5f * dp, StrokeCap.Round)
-        } else {
-            // Reorder mode: squares.
-            val s = mainH + 6 * dp
-            val others = main.indices.filter { it != reo.from }.toMutableList()
-            val slots = others.toMutableList<Int?>().apply { add(reo.target, null) }
-            for ((slot, idx) in slots.withIndex()) {
-                if (idx == null) continue
-                val x = reo.anchorX + slot * s
-                drawSquareThumb(this, vm, p, main[idx], Rect(x, mainRow.top, x + mainH, mainRow.bottom), dp, 1f)
-            }
-            val fx = reo.fingerX - mainH / 2
-            val lift = Rect(fx - 4 * dp, mainRow.top - 6 * dp, fx + mainH + 4 * dp, mainRow.bottom + 2 * dp)
-            drawRoundRect(Color.Black.copy(alpha = 0.4f), lift.topLeft + Offset(0f, 4 * dp), lift.size, CornerRadius(8 * dp))
-            drawSquareThumb(this, vm, p, main[reo.from], lift, dp, 1f)
-            drawRoundRect(Color.White, lift.topLeft, lift.size, CornerRadius(8 * dp), style = Stroke(2 * dp))
-        }
+            drawRuler(this, ref, pxPerUs, cx, rulerH, offset, measurer, p.durationUs)
 
-        // ---- selection on the main track / rows: border, handles, keyframes ----
-        if (selId != null && reo == null && move == null) {
-            val c = p.clipById(selId)
-            val row = rs.firstOrNull { r -> r.track?.clips?.any { it.id == selId } == true }
-            if (c != null && row != null && (row.kind == RowKind.MAIN || row.bottom > mainTop + mainH)) {
-                val r = if (row.kind == RowKind.MAIN) {
-                    val (s, e) = mainVis(p, main.indexOf(c))
-                    Rect(xOf(s), row.top, xOf(e), row.bottom)
-                } else Rect(xOf(c.startUs), row.top, xOf(c.endUs), row.bottom)
-                val clipTop = if (row.kind == RowKind.MAIN) 0f else mainTop + mainH + 4 * dp
-                clipRect(top = clipTop) {
-                    drawSelection(this, r, handleW, dp)
-                    // Duration badge.
-                    val badgeL = if (row.kind == RowKind.MAIN) r.left + 4 * dp else max(r.left + 4 * dp, r.right - 52 * dp)
-                    drawLabel(this, measurer, formatSeconds(c.durationUs), Rect(badgeL, r.top, badgeL + 76 * dp, r.top + 16 * dp), 10.sp, Color.White, bg = Color(0x99000000))
-                    if (c.hasPicture) {
-                        for (k in vm.keyTimes(c)) {
-                            val kx = xOf(c.startUs + k)
-                            val near = abs(c.startUs + k - playheadState.value) <= vm.keyTolUs
-                            drawDiamond(this, Offset(kx, r.bottom - 7 * dp), 5 * dp, if (near) Palette.Keyframe else Color.White)
+            // ---- rows below the main track (scrolling, clipped) ----
+            clipRect(top = mainTop + mainH + 4 * dp) {
+                for ((ri, row) in rs.withIndex()) {
+                    if (row.kind == RowKind.MAIN) continue
+                    if (row.bottom < mainTop + mainH || row.top > size.height) continue
+                    when (row.kind) {
+                        RowKind.TRACK -> for (c in row.track!!.clips) {
+                            if (c.endUs < tLeft || c.startUs > tRight) continue
+                            if (move?.clipId == c.id) continue
+                            val r = Rect(xOf(c.startUs), row.top, xOf(c.endUs), row.bottom)
+                            drawOverlayClip(this, vm, p, c, r, measurer, c.id == selId, pxPerUs, ref, cx)
+                        }
+                        RowKind.CAPTIONS -> for (c in p.captions) {
+                            if (c.endUs < tLeft || c.startUs > tRight) continue
+                            val r = Rect(xOf(c.startUs) + 1 * dp, row.top, xOf(c.endUs) - 1 * dp, row.bottom)
+                            if (r.width < 1f) continue
+                            val sel = c.id == selCap
+                            drawRoundRect(Palette.Caption.copy(alpha = if (sel) 0.45f else 0.22f), r.topLeft, r.size, CornerRadius(6 * dp))
+                            if (sel) drawRoundRect(Color.White, r.topLeft, r.size, CornerRadius(6 * dp), style = Stroke(2 * dp))
+                            drawLabel(this, measurer, c.text.replace('\n', ' '), r, 12.sp, Palette.Text)
+                        }
+                        RowKind.ADD_AUDIO -> {
+                            val l = max(xOf(0), 0f)
+                            val r = Rect(l, row.top, w, row.bottom)
+                            drawRoundRect(Palette.Surface1, Offset(xOf(0), row.top), Size(max(w - xOf(0), 0f), row.height), CornerRadius(8 * dp))
+                            drawLabel(this, measurer, "+  Add audio", Rect(xOf(0) + 8 * dp, r.top, w, r.bottom), 13.sp, Palette.Muted)
+                        }
+                        RowKind.MAIN -> Unit
+                    }
+                    // Hover highlight while moving onto this row.
+                    if (move != null && move!!.rowIndex == ri) drawRect(Palette.Accent.copy(alpha = 0.08f), Offset(0f, row.top - 2 * dp), Size(w, row.height + 4 * dp))
+                }
+                // The clip being moved.
+                move?.let { m ->
+                    val c = p.clipById(m.clipId)
+                    val row = rs.getOrNull(m.rowIndex)
+                    if (c != null && row != null) {
+                        val r = Rect(xOf(m.startUs), row.top, xOf(m.startUs + c.durationUs), row.bottom)
+                        drawOverlayClip(this, vm, p, c, r, measurer, true, pxPerUs, ref, cx, alpha = 0.85f)
+                    }
+                }
+            }
+
+            // ---- main track ----
+            val main = p.main.clips
+            val mainRow = rs.first()
+            val reo = reorder
+            if (reo == null) {
+                for ((i, c) in main.withIndex()) {
+                    val (s, e) = mainVis(p, i)
+                    if (e < tLeft || s > tRight) continue
+                    val r = Rect(xOf(s) + 1 * dp, mainRow.top, xOf(e) - 1 * dp, mainRow.bottom)
+                    drawMainClip(this, vm, p, c, r, mainH, pxPerUs, measurer)
+                }
+                // Junctions.
+                for (i in 1 until main.size) {
+                    val jx = xOf(mainVis(p, i).first)
+                    if (jx < -40 * dp || jx > w + 40 * dp) continue
+                    drawJunction(this, Offset(jx, mainRow.centerY), main[i].transitionIn != null, dp)
+                }
+                // "+" after the last clip.
+                val endX = xOf(main.lastOrNull()?.endUs ?: 0)
+                val plus = Rect(endX + 14 * dp, mainRow.centerY - 20 * dp, endX + 54 * dp, mainRow.centerY + 20 * dp)
+                drawRoundRect(Color.White, plus.topLeft, plus.size, CornerRadius(8 * dp))
+                drawLine(Palette.Bg0, Offset(plus.center.x - 8 * dp, plus.center.y), Offset(plus.center.x + 8 * dp, plus.center.y), 2.5f * dp, StrokeCap.Round)
+                drawLine(Palette.Bg0, Offset(plus.center.x, plus.center.y - 8 * dp), Offset(plus.center.x, plus.center.y + 8 * dp), 2.5f * dp, StrokeCap.Round)
+            } else {
+                // Reorder mode: squares.
+                val s = mainH + 6 * dp
+                val others = main.indices.filter { it != reo.from }.toMutableList()
+                val slots = others.toMutableList<Int?>().apply { add(reo.target, null) }
+                for ((slot, idx) in slots.withIndex()) {
+                    if (idx == null) continue
+                    val x = reo.anchorX + slot * s
+                    drawSquareThumb(this, vm, p, main[idx], Rect(x, mainRow.top, x + mainH, mainRow.bottom), dp, 1f)
+                }
+                val fx = reo.fingerX - mainH / 2
+                val lift = Rect(fx - 4 * dp, mainRow.top - 6 * dp, fx + mainH + 4 * dp, mainRow.bottom + 2 * dp)
+                drawRoundRect(Color.Black.copy(alpha = 0.4f), lift.topLeft + Offset(0f, 4 * dp), lift.size, CornerRadius(8 * dp))
+                drawSquareThumb(this, vm, p, main[reo.from], lift, dp, 1f)
+                drawRoundRect(Color.White, lift.topLeft, lift.size, CornerRadius(8 * dp), style = Stroke(2 * dp))
+            }
+
+            // ---- selection on the main track / rows: border, handles, keyframes ----
+            if (selId != null && reo == null && move == null) {
+                val c = p.clipById(selId)
+                val row = rs.firstOrNull { r -> r.track?.clips?.any { it.id == selId } == true }
+                if (c != null && row != null && (row.kind == RowKind.MAIN || row.bottom > mainTop + mainH)) {
+                    val r = if (row.kind == RowKind.MAIN) {
+                        val (s, e) = mainVis(p, main.indexOf(c))
+                        Rect(xOf(s), row.top, xOf(e), row.bottom)
+                    } else Rect(xOf(c.startUs), row.top, xOf(c.endUs), row.bottom)
+                    val clipTop = if (row.kind == RowKind.MAIN) 0f else mainTop + mainH + 4 * dp
+                    clipRect(top = clipTop) {
+                        drawSelection(this, r, handleW, dp)
+                        // Duration badge.
+                        val badgeL = if (row.kind == RowKind.MAIN) r.left + 4 * dp else max(r.left + 4 * dp, r.right - 52 * dp)
+                        drawLabel(this, measurer, formatSeconds(c.durationUs), Rect(badgeL, r.top, badgeL + 76 * dp, r.top + 16 * dp), 10.sp, Color.White, bg = Color(0x99000000))
+                        if (c.hasPicture) {
+                            for (k in vm.keyTimes(c)) {
+                                val kx = xOf(c.startUs + k)
+                                val near = abs(c.startUs + k - playheadState.value) <= vm.keyTolUs
+                                drawDiamond(this, Offset(kx, r.bottom - 7 * dp), 5 * dp, if (near) Palette.Keyframe else Color.White)
+                            }
                         }
                     }
                 }
             }
+
+            // ---- snap guide and playhead ----
+            snapLineUs?.let { t ->
+                val x = xOf(t)
+                drawLine(Palette.Keyframe, Offset(x, rulerH), Offset(x, size.height), 1.5f * dp)
+            }
+            drawLine(Color.White, Offset(cx, rulerH - 6 * dp), Offset(cx, size.height), 2 * dp)
+            val tri = Path().apply {
+                moveTo(cx - 6 * dp, rulerH - 12 * dp); lineTo(cx + 6 * dp, rulerH - 12 * dp); lineTo(cx, rulerH - 4 * dp); close()
+            }
+            drawPath(tri, Color.White)
         }
 
-        // ---- snap guide and playhead ----
-        snapLineUs?.let { t ->
-            val x = xOf(t)
-            drawLine(Palette.Keyframe, Offset(x, rulerH), Offset(x, size.height), 1.5f * dp)
+        // ---- accessibility: invisible nodes over the canvas ----------------------------------------------
+        // Each clip, caption, junction and keyframe gets a node where it is drawn, so TalkBack can find it by
+        // touch and step through it in order. Off-screen items are squeezed into a 16 dp gutter at each edge
+        // (and rows scrolled out of view into the top or bottom of the row area), never overlapping, so every
+        // item stays reachable. Positions are read in the layout phase: playback doesn't recompose this.
+        val a11yRects = remember(dp) {
+            derivedStateOf {
+                val p = projectState.value
+                val w = viewWidth
+                val h = viewHeight
+                val out = HashMap<String, IntRect>()
+                if (w <= 0f || h <= 0f) return@derivedStateOf out
+                val ref = playheadState.value
+                val cx = w / 2
+                val g = 16 * dp
+                val wi = w.roundToInt()
+                fun fx(x: Float) = when {
+                    x < g -> g * w / (w + (g - x))
+                    x > w - g -> w - g * w / (w + (x - (w - g)))
+                    else -> x
+                }
+                val areaTop = mainTop + mainH + 4 * dp
+                val gv = 6 * dp
+                fun fy(y: Float) = when {
+                    y < areaTop + gv -> areaTop + gv * h / (h + (areaTop + gv - y))
+                    y > h - gv -> h - gv * h / (h + (y - (h - gv)))
+                    else -> y
+                }
+                fun xOf(t: Long) = cx + (t - ref) * pxPerUs
+                fun placeRow(keys: List<String>, spans: List<Pair<Float, Float>>, top: Int, bottom: Int) {
+                    var prevR = 0
+                    for (i in keys.indices) {
+                        val l = max(fx(spans[i].first).roundToInt(), prevR)
+                        val r = max(fx(spans[i].second).roundToInt(), l + 1)
+                        prevR = r
+                        if (l < wi) out[keys[i]] = IntRect(l, top, min(r, wi), max(bottom, top + 1))
+                    }
+                }
+                val rs = rows(p)
+                for (row in rs) {
+                    when (row.kind) {
+                        RowKind.MAIN -> {
+                            val clips = p.main.clips
+                            val top = row.top.roundToInt()
+                            val bottom = row.bottom.roundToInt()
+                            placeRow(clips.map { it.id }, clips.indices.map { i -> mainVis(p, i).let { (s, e) -> xOf(s) to xOf(e) } }, top, bottom)
+                            // Junctions in the middle band, so they never hide a whole clip.
+                            for (i in 1 until clips.size) {
+                                val jx = xOf(mainVis(p, i).first)
+                                if (jx < g || jx > w - g) continue
+                                out["j:" + clips[i].id] = IntRect((jx - 14 * dp).roundToInt(), (row.centerY - 12 * dp).roundToInt(), (jx + 14 * dp).roundToInt(), (row.centerY + 12 * dp).roundToInt())
+                            }
+                            val endX = xOf(clips.lastOrNull()?.endUs ?: 0)
+                            out["plus"] = if (endX + 54 * dp <= w) IntRect((endX + 14 * dp).roundToInt(), (row.centerY - 20 * dp).roundToInt(), (endX + 54 * dp).roundToInt(), (row.centerY + 20 * dp).roundToInt())
+                            else IntRect((w - g).roundToInt(), top, wi, top + (10 * dp).roundToInt())
+                        }
+                        RowKind.TRACK -> {
+                            val clips = row.track!!.clips.sortedBy { it.startUs }
+                            placeRow(clips.map { it.id }, clips.map { xOf(it.startUs) to xOf(it.endUs) }, fy(row.top).roundToInt(), fy(row.bottom).roundToInt())
+                        }
+                        RowKind.CAPTIONS -> placeRow(p.captions.map { "c:" + it.id }, p.captions.map { xOf(it.startUs) to xOf(it.endUs) }, fy(row.top).roundToInt(), fy(row.bottom).roundToInt())
+                        RowKind.ADD_AUDIO -> out["addAudio"] = IntRect(fx(xOf(0)).roundToInt().coerceIn(0, wi - 1), fy(row.top).roundToInt(), wi, max(fy(row.bottom).roundToInt(), fy(row.top).roundToInt() + 1))
+                    }
+                }
+                // Keyframes of the selected clip (visible ones), in the bottom band of its row.
+                val sel = (selState.value as? Selection.ClipSel)?.let { p.clipById(it.id) }
+                val selRow = sel?.let { c -> rs.firstOrNull { r -> r.track?.clips?.any { it.id == c.id } == true } }
+                if (sel != null && selRow != null && sel.hasPicture) {
+                    val b = if (selRow.kind == RowKind.MAIN) selRow.bottom else fy(selRow.bottom)
+                    for (k in vm.keyTimes(sel)) {
+                        val kx = xOf(sel.startUs + k)
+                        if (kx < g || kx > w - g) continue
+                        out["k:$k"] = IntRect((kx - 12 * dp).roundToInt(), (b - 16 * dp).roundToInt(), (kx + 12 * dp).roundToInt(), b.roundToInt())
+                    }
+                }
+                // The playhead, over the ruler.
+                out["playhead"] = IntRect((cx - 24 * dp).roundToInt(), 0, (cx + 24 * dp).roundToInt(), rulerH.roundToInt())
+                out
+            }
         }
-        drawLine(Color.White, Offset(cx, rulerH - 6 * dp), Offset(cx, size.height), 2 * dp)
-        val tri = Path().apply {
-            moveTo(cx - 6 * dp, rulerH - 12 * dp); lineTo(cx + 6 * dp, rulerH - 12 * dp); lineTo(cx, rulerH - 4 * dp); close()
+
+        fun Modifier.a11yAt(key: String): Modifier = this
+            .offset { a11yRects.value[key]?.topLeft ?: IntOffset.Zero }
+            .layout { m, _ ->
+                val r = a11yRects.value[key]
+                val w = r?.width?.coerceAtLeast(0) ?: 0
+                val h = r?.height?.coerceAtLeast(0) ?: 0
+                val pl = m.measure(Constraints.fixed(w, h))
+                layout(w, h) { pl.place(0, 0) }
+            }
+
+        fun act(name: String, f: () -> Boolean) = CustomAccessibilityAction(name, f)
+        fun trimBy(id: String, start: Boolean, d: Long): Boolean {
+            val before = vm.current?.clipById(id) ?: return false
+            vm.pause()
+            vm.edit { if (start) TimelineEdit.trimStart(it, id, d) else TimelineEdit.trimEnd(it, id, d) }
+            val ok = vm.current?.clipById(id) != before
+            if (!ok) Errors.toast("Can't trim further")
+            return ok
         }
-        drawPath(tri, Color.White)
+
+        val p = project
+        val selId = (selection as? Selection.ClipSel)?.id
+        val selCapId = (selection as? Selection.CaptionSel)?.id
+        var order = 0
+        // Main track.
+        val mainClips = p.main.clips
+        for ((i, c) in mainClips.withIndex()) key(c.id) {
+            val isSel = c.id == selId
+            val label = "${clipKindName(c.kind)} clip ${i + 1}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}" + clipExtra(c)
+            val idx = order++
+            Box(Modifier.a11yAt(c.id).semantics {
+                role = Role.Button
+                contentDescription = label
+                selected = isSel
+                traversalIndex = idx.toFloat()
+                onClick(if (isSel) "Deselect" else "Select") { vm.selectClip(if (isSel) null else c.id); true }
+                customActions = buildList {
+                    add(act("Split at playhead") { vm.selectClip(c.id); vm.splitSelected(); true })
+                    add(act("Delete") { vm.selectClip(c.id); vm.deleteSelected(); Errors.toast("Clip deleted"); true })
+                    add(act("Trim start +0.1 seconds") { trimBy(c.id, true, 100_000) })
+                    add(act("Trim start -0.1 seconds") { trimBy(c.id, true, -100_000) })
+                    add(act("Trim end +0.1 seconds") { trimBy(c.id, false, 100_000) })
+                    add(act("Trim end -0.1 seconds") { trimBy(c.id, false, -100_000) })
+                    if (i > 0) add(act("Move earlier") { vm.edit { pr -> TimelineEdit.reorderMain(pr, i, i - 1) }; true })
+                    if (i < mainClips.lastIndex) add(act("Move later") { vm.edit { pr -> TimelineEdit.reorderMain(pr, i, i + 1) }; true })
+                    add(act("Move playhead to clip start") { vm.pause(); vm.seek(c.startUs, true); true })
+                    if (i > 0) add(act("Transition before this clip") { vm.selectClip(null); vm.openPanel(Panel.Transition(c.id)); true })
+                    if (isSel) keyframeActions(vm, c)?.let { addAll(it) }
+                }
+            })
+        }
+        // Transition junctions (visible ones) and the add button.
+        for (i in 1 until mainClips.size) key("j:" + mainClips[i].id) {
+            val c = mainClips[i]
+            val name = c.transitionIn?.let { t -> com.videotbd.engine.TransitionCatalog.all.firstOrNull { it.id == t.type }?.name ?: t.type } ?: "none"
+            val idx = order++
+            Box(Modifier.a11yAt("j:" + c.id).semantics {
+                role = Role.Button
+                contentDescription = "Transition between clips $i and ${i + 1}, $name"
+                traversalIndex = idx.toFloat()
+                onClick("Edit transition") { vm.selectClip(null); vm.openPanel(Panel.Transition(c.id)); true }
+            })
+        }
+        Box(Modifier.a11yAt("plus").semantics {
+            role = Role.Button
+            contentDescription = "Add clips"
+            traversalIndex = (order++).toFloat()
+            onClick { onAddMain(); true }
+        })
+        // Overlay, text and audio rows.
+        val trackOrder = listOf(TrackKind.OVERLAY, TrackKind.TEXT, TrackKind.AUDIO)
+        for (k in trackOrder) for (t in p.tracks.filter { it.kind == k }) {
+            for ((i, c) in t.clips.sortedBy { it.startUs }.withIndex()) key(c.id) {
+                val isSel = c.id == selId
+                val label = "${trackPrefix(t.kind, c.kind)}${clipKindName(c.kind)} clip ${i + 1}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}" + clipExtra(c)
+                val idx = order++
+                Box(Modifier.a11yAt(c.id).semantics {
+                    role = Role.Button
+                    contentDescription = label
+                    selected = isSel
+                    traversalIndex = idx.toFloat()
+                    onClick(if (isSel) "Deselect" else "Select") { vm.selectClip(if (isSel) null else c.id); true }
+                    customActions = buildList {
+                        add(act("Split at playhead") { vm.selectClip(c.id); vm.splitSelected(); true })
+                        add(act("Delete") { vm.selectClip(c.id); vm.deleteSelected(); Errors.toast("Clip deleted"); true })
+                        add(act("Trim start +0.1 seconds") { trimBy(c.id, true, 100_000) })
+                        add(act("Trim start -0.1 seconds") { trimBy(c.id, true, -100_000) })
+                        add(act("Trim end +0.1 seconds") { trimBy(c.id, false, 100_000) })
+                        add(act("Trim end -0.1 seconds") { trimBy(c.id, false, -100_000) })
+                        fun moveTo(start: Long): Boolean {
+                            val cur = vm.current?.clipById(c.id) ?: return false
+                            vm.edit { pr -> TimelineEdit.moveOverlay(pr, c.id, start.coerceAtLeast(0)).first }
+                            return vm.current?.clipById(c.id)?.startUs != cur.startUs
+                        }
+                        add(act("Move earlier 0.5 seconds") { moveTo((vm.current?.clipById(c.id)?.startUs ?: c.startUs) - 500_000) })
+                        add(act("Move later 0.5 seconds") { moveTo((vm.current?.clipById(c.id)?.startUs ?: c.startUs) + 500_000) })
+                        add(act("Move to playhead") { moveTo(vm.playhead.value) })
+                        add(act("Move playhead to clip start") { vm.pause(); vm.seek(c.startUs, true); true })
+                        if (isSel) keyframeActions(vm, c)?.let { addAll(it) }
+                    }
+                })
+            }
+        }
+        if (p.tracks.none { it.kind == TrackKind.AUDIO }) Box(Modifier.a11yAt("addAudio").semantics {
+            role = Role.Button
+            contentDescription = "Add audio"
+            traversalIndex = (order++).toFloat()
+            onClick { onAddAudio(); true }
+        })
+        // Captions.
+        for ((i, c) in p.captions.withIndex()) key("c:" + c.id) {
+            val isSel = c.id == selCapId
+            val idx = order++
+            Box(Modifier.a11yAt("c:" + c.id).semantics {
+                role = Role.Button
+                contentDescription = "Caption ${i + 1}, ${c.text.replace('\n', ' ')}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}"
+                selected = isSel
+                traversalIndex = idx.toFloat()
+                onClick(if (isSel) "Deselect" else "Select") {
+                    vm.select(if (isSel) Selection.None else Selection.CaptionSel(c.id))
+                    if (!isSel) { vm.pause(); vm.seek(c.startUs, true) }
+                    true
+                }
+            })
+        }
+        // Keyframe diamonds of the selected clip.
+        val selClip = selId?.let { p.clipById(it) }
+        if (selClip != null && selClip.hasPicture) for (k in vm.keyTimes(selClip)) key("k:$k") {
+            val idx = order++
+            Box(Modifier.a11yAt("k:$k").semantics {
+                role = Role.Button
+                contentDescription = "Keyframe at ${spokenTime(selClip.startUs + k)}"
+                traversalIndex = idx.toFloat()
+                onClick("Move playhead here") { vm.pause(); vm.seek(selClip.startUs + k, true); true }
+            })
+        }
+        // The playhead scrubber.
+        PlayheadNode(Modifier.a11yAt("playhead"), vm, p.durationUs)
     }
+}
+
+/** The playhead scrubber node: its own scope, so playback recomposes only this. */
+@Composable
+private fun PlayheadNode(modifier: Modifier, vm: EditorViewModel, durationUs: Long) {
+    val ph by vm.playhead.collectAsState()
+    Box(modifier.playheadSemantics(vm, ph, durationUs).semantics { traversalIndex = -1f })
+}
+
+private fun clipKindName(k: ClipKind) = when (k) {
+    ClipKind.VIDEO -> "Video"
+    ClipKind.IMAGE -> "Photo"
+    ClipKind.AUDIO -> "Audio"
+    ClipKind.TEXT -> "Text"
+    ClipKind.STICKER -> "Sticker"
+    ClipKind.COLOR -> "Colour"
+    ClipKind.ADJUSTMENT -> "Adjustment"
+}
+
+private fun trackPrefix(t: TrackKind, k: ClipKind) = if (t == TrackKind.OVERLAY && (k == ClipKind.VIDEO || k == ClipKind.IMAGE)) "Overlay " else ""
+
+/** What else a clip's spoken label says: its text, a changed speed, muted. */
+private fun clipExtra(c: Clip): String = buildString {
+    if (c.kind == ClipKind.TEXT) c.text?.text?.takeIf { it.isNotBlank() }?.let { append(", \"${it.replace('\n', ' ').take(60)}\"") }
+    if (c.speedCurve.isNotEmpty()) append(", speed curve") else if (abs(c.speed - 1f) > 0.001f) append(", speed ${com.videotbd.app.ui.spokenValue(formatSpeed(c.speed))}")
+    if (c.audio.muted) append(", muted")
+}
+
+/** Previous / next keyframe of the selected clip, for its node's actions. */
+private fun keyframeActions(vm: EditorViewModel, c: Clip): List<CustomAccessibilityAction>? {
+    if (!c.hasPicture) return null
+    val keys = vm.keyTimes(c)
+    if (keys.isEmpty()) return null
+    return listOf(
+        CustomAccessibilityAction("Previous keyframe") {
+            val t = vm.playhead.value - c.startUs
+            val k = keys.lastOrNull { it < t - vm.keyTolUs } ?: return@CustomAccessibilityAction false
+            vm.pause(); vm.seek(c.startUs + k, true); true
+        },
+        CustomAccessibilityAction("Next keyframe") {
+            val t = vm.playhead.value - c.startUs
+            val k = keys.firstOrNull { it > t + vm.keyTolUs } ?: return@CustomAccessibilityAction false
+            vm.pause(); vm.seek(c.startUs + k, true); true
+        },
+    )
 }
 
 // ---- drawing helpers ------------------------------------------------------------------------------

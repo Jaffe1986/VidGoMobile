@@ -20,6 +20,20 @@ class SpeechModelsTest {
     private val ctx get() = TestAudio.context
 
     @Test
+    fun defaultSizeFollowsDeviceTier() {
+        try {
+            com.videotbd.engine.DeviceTier.override = null
+            assertEquals("base", SpeechModels.defaultSize(ctx)) // this phone is HIGH
+            com.videotbd.engine.DeviceTier.override = com.videotbd.engine.DeviceTier.Tier.LOW
+            assertEquals("tiny", SpeechModels.defaultSize(ctx))
+            com.videotbd.engine.DeviceTier.override = com.videotbd.engine.DeviceTier.Tier.MID
+            assertEquals("base", SpeechModels.defaultSize(ctx))
+        } finally {
+            com.videotbd.engine.DeviceTier.override = null
+        }
+    }
+
+    @Test
     fun catalogAndSelection() {
         assertEquals(6, SpeechModels.all.size)
         assertEquals("base.en", SpeechModels.forLanguage("base", "en").id)

@@ -37,6 +37,15 @@ import androidx.compose.material.icons.filled.VolumeDown
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.SpaceBar
 import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -154,26 +163,33 @@ fun VoiceOverPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
                     else -> "Records from ${formatTime(playhead)}"
                 },
                 color = if (countdown > 0) Palette.Accent else Palette.Text, fontSize = if (countdown > 0) 40.sp else 16.sp, fontWeight = FontWeight.SemiBold,
+                // The countdown and the start are announced; the running time is not (it changes every frame).
+                modifier = Modifier.semantics {
+                    when {
+                        countdown > 0 -> { contentDescription = "Recording in $countdown"; liveRegion = LiveRegionMode.Polite }
+                        recording -> { contentDescription = "Recording"; liveRegion = LiveRegionMode.Polite }
+                    }
+                },
             )
             Spacer(Modifier.height(12.dp))
             // Level meter.
             Box(Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(5.dp)).background(Palette.Surface2)) {
-                Box(Modifier.fillMaxWidth(if (recording) shown else 0f).fillMaxHeight().background(if (shown > 0.9f) Palette.Danger else Palette.Accent))
+                Box(Modifier.fillMaxWidth(if (recording) shown else 0f).fillMaxHeight().background(if (shown > 0.9f) Palette.DangerFill else Palette.Accent))
             }
             Spacer(Modifier.height(16.dp))
             Box(
-                Modifier.size(76.dp).clip(CircleShape).background(if (recording) Palette.Danger else Palette.Surface1).border(3.dp, Palette.Text, CircleShape)
-                    .clickable(enabled = countdown == 0) {
+                Modifier.size(76.dp).clip(CircleShape).background(if (recording) Palette.DangerFill else Palette.Surface1).border(3.dp, Palette.Text, CircleShape)
+                    .clickable(enabled = countdown == 0, role = Role.Button) {
                         if (recording) stop()
                         else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) begin()
                         else permission.launch(Manifest.permission.RECORD_AUDIO)
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(if (recording) Icons.Default.Stop else Icons.Default.Mic, if (recording) "Stop" else "Record", tint = if (recording) Color.White else Palette.Danger, modifier = Modifier.size(36.dp))
+                Icon(if (recording) Icons.Default.Stop else Icons.Default.Mic, if (recording) "Stop recording" else "Start recording", tint = if (recording) Color.White else Palette.Danger, modifier = Modifier.size(36.dp))
             }
             Spacer(Modifier.height(8.dp))
-            Text(if (recording) "Tap to stop" else "Tap to record", color = Palette.Muted, fontSize = 12.sp)
+            Text(if (recording) "Tap to stop" else "Tap to record", color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.clearAndSetSemantics {})
         }
         ToggleRow("Play the video while recording", playAlong, { playAlong = it }, sub = "Use headphones to keep the sound out of the mic", enabled = !recording)
     }
@@ -243,7 +259,7 @@ fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
                 Column {
                     Text("Sets the whole mix to a loudness target.", color = Palette.Muted, fontSize = 13.sp)
                     for ((label, lufs) in loudnessTargets()) {
-                        Text(label, color = Palette.Text, modifier = Modifier.fillMaxWidth().clickable { normalize = false; normalizeMix(vm, lufs) }.padding(vertical = 12.dp))
+                        Text(label, color = Palette.Text, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { normalize = false; normalizeMix(vm, lufs) }.padding(vertical = 12.dp))
                     }
                 }
             },
@@ -257,7 +273,7 @@ fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
 @Composable
 private fun AiRow(it: AiItem) {
     Row(
-        Modifier.fillMaxWidth().height(60.dp).clickable(enabled = it.enabled, onClick = it.onClick).padding(horizontal = 16.dp).alpha(if (it.enabled) 1f else 0.4f),
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).clickable(enabled = it.enabled, role = Role.Button, onClick = it.onClick).padding(horizontal = 16.dp, vertical = 4.dp).alpha(if (it.enabled) 1f else 0.4f),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(Palette.Surface1), contentAlignment = Alignment.Center) {
@@ -318,14 +334,25 @@ private fun silencesFromSpeech(vm: EditorViewModel) {
 
 @Composable
 fun CutoutPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
+    val ctx = LocalContext.current
     val cut = c.cutout
     val ready = cut != null && cut.maskCacheKey.isNotEmpty()
+    // The better segmentation model downloads on first use; until then the bundled one is used.
+    val modelFlow = remember { com.videotbd.app.util.quiet(null) { com.videotbd.vision.Cutout.betterModelState(ctx) } }
+    val model = modelFlow?.collectAsState()?.value
+    // A file check: masks made with the bundled model, redone by "Redo" once the better one is there.
+    val lowQuality = ready && com.videotbd.app.util.quiet(false) { com.videotbd.vision.Cutout.isLowQuality(ctx, cut!!.maskCacheKey) }
     PanelScaffold("Background removal", close) {
         ToggleRow("Remove background", cut?.enabled == true && ready, { on ->
             if (!on) vm.editClip { it.copy(cutout = it.cutout?.copy(enabled = false)) }
             else if (ready) vm.editClip { it.copy(cutout = it.cutout!!.copy(enabled = true)) }
             else analyzeCutout(vm, p, c)
         }, sub = if (ready) "Layers below, or the canvas background, show through" else "Finds people in the clip (takes a while for long videos)")
+        if (model is com.videotbd.vision.VisionModels.State.Downloading) {
+            Text("Better quality model: downloading… ${(model.progress * 100).toInt()} %", color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+        } else if (lowQuality && model is com.videotbd.vision.VisionModels.State.Ready) {
+            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { GhostButton("Redo with the better model", { analyzeCutout(vm, p, c) }) }
+        }
         Spacer(Modifier.height(12.dp))
     }
 }
@@ -377,7 +404,7 @@ fun TtsPanel(vm: EditorViewModel, initial: String, close: () -> Unit) {
         // Always in view, even with the keyboard up.
         Text(
             "Add", color = if (canAdd) Palette.Accent else Palette.Border, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = canAdd) { add() }.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(enabled = canAdd, role = Role.Button, onClickLabel = "Add speech to the timeline") { add() }.minimumInteractiveComponentSize().padding(horizontal = 12.dp, vertical = 8.dp),
         )
     }) {
         Scroll {
@@ -410,7 +437,7 @@ fun TtsPanel(vm: EditorViewModel, initial: String, close: () -> Unit) {
                             Row(
                                 Modifier.fillMaxWidth().padding(vertical = 2.dp).clip(RoundedCornerShape(10.dp))
                                     .background(if (sel) Palette.Accent.copy(alpha = 0.18f) else Palette.Surface1)
-                                    .clickable { voiceId = v.id }.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    .selectable(sel, role = Role.RadioButton) { voiceId = v.id }.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(Modifier.weight(1f)) {

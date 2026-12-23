@@ -18,7 +18,13 @@ import com.videotbd.engine.gl.Gl
  * and decodes forward. Frames earlier than the target are dropped and a frame later than it is held for
  * the next call, so the texture always shows the frame at the target time.
  */
-class VideoSource(context: Context, override val media: MediaItem, frameHandler: Handler) : VideoFrames {
+class VideoSource(
+    context: Context,
+    override val media: MediaItem,
+    frameHandler: Handler,
+    /** Ask the decoder to tone-map HDR to SDR (preview and SDR export). False keeps the HDR signal (HDR export). */
+    toneMapHdr: Boolean = true,
+) : VideoFrames {
     val texture: Int = Gl.textureOes()
     val texMatrix = FloatArray(16).also { android.opengl.Matrix.setIdentityM(it, 0) }
     /** True when the decoder tone-maps HDR itself; otherwise the shader does. */
@@ -48,7 +54,7 @@ class VideoSource(context: Context, override val media: MediaItem, frameHandler:
         extractor.selectTrack(track)
         val format = extractor.getTrackFormat(track)
         val mime = format.getString(MediaFormat.KEY_MIME)!!
-        if (media.hdr.isNotEmpty() && Build.VERSION.SDK_INT >= 31) {
+        if (toneMapHdr && media.hdr.isNotEmpty() && Build.VERSION.SDK_INT >= 31) {
             // Ask the decoder for SDR output (tone-mapped by the device, as the camera app's own player does).
             format.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }

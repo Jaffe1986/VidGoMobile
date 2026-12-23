@@ -33,6 +33,11 @@ data class ExportSettings(
     val writeSrt: Boolean = false,
     val fromUs: Long = 0,
     val toUs: Long = Long.MAX_VALUE,
+    /**
+     * 10-bit HDR (HEVC Main10, BT.2020 HLG) when the device can encode it ([Exporter.supportsHdr]); HDR clips
+     * keep their highlights and SDR material is placed at the standard SDR-white level. Ignored otherwise.
+     */
+    val hdr: Boolean = false,
 )
 
 data class ExportResult(val ok: Boolean, val file: File?, val srt: File?, val error: String? = null, val cancelled: Boolean = false)
@@ -57,8 +62,11 @@ class Exporter(private val context: Context) {
         val width = w and 1.inv()
         val height = h and 1.inv()
         val fps = settings.fps
-        val mime = if (settings.hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val bpp = when (settings.quality) { "low" -> 0.06; "high" -> 0.2; else -> 0.12 } * (if (settings.hevc) 0.65 else 1.0)
+        val hdr = settings.hdr && supportsHdr()
+        val hevc = settings.hevc || hdr
+        val mime = if (hevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        // 10-bit HDR needs about a quarter more bits than 8-bit HEVC for the same quality.
+        val bpp = when (settings.quality) { "low" -> 0.06; "high" -> 0.2; else -> 0.12 } * (if (hevc) 0.65 else 1.0) * (if (hdr) 1.25 else 1.0)
         val bitrate = min(120_000_000.0, width.toDouble() * height * fps * bpp).toInt()
 
         var video: MediaCodec? = null
@@ -75,7 +83,12 @@ class Exporter(private val context: Context) {
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                if (!settings.hevc && supportsProfile(mime, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)) {
+                if (hdr) {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                } else if (!hevc && supportsProfile(mime, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)) {
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
                     setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel52)
                 }
@@ -96,13 +109,14 @@ class Exporter(private val context: Context) {
 
             output.parentFile?.mkdirs()
             muxer = MediaMuxer(output.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val e = EglCore(recordable = true)
+            val e = EglCore(recordable = true, tenBit = hdr)
             egl = e
-            val surf = e.windowSurface(inputSurface)
+            val surf = if (hdr) e.hlgWindowSurface(inputSurface) else e.windowSurface(inputSurface)
             e.makeCurrent(surf)
             val c = Compositor(context)
             comp = c
             c.project = project.copy(captionsVisible = settings.burnCaptions)
+            c.hdrOutput = hdr
             c.setSize(width, height)
             c.maxDecoders = 4
             var mixerOk = try { mixer.setProject(project); true } catch (t: Throwable) { Log.w("Exporter", "no audio mixer: $t"); false }
@@ -182,6 +196,7 @@ class Exporter(private val context: Context) {
             }
 
             val frames = max(1, ceil(totalUs * fps / 1e6).toInt())
+            Thermal.init(context)
             for (n in 0 until frames) {
                 val ptsUs = n * 1_000_000L / fps
                 c.render(from + ptsUs, settings.burnCaptions)
@@ -191,6 +206,9 @@ class Exporter(private val context: Context) {
                 e.swap(surf)
                 drain(video, true, false)
                 feedAudio(min(totalUs, (n + 1) * 1_000_000L / fps), false)
+                // A hot phone gets breathing room between frames instead of a thermal shutdown.
+                val pause = Thermal.exportPauseMs()
+                if (pause > 0) Thread.sleep(pause)
                 if (!onProgress((n + 1).toFloat() / frames)) {
                     cancelled = true
                     break
@@ -240,6 +258,24 @@ class Exporter(private val context: Context) {
         private fun supportsProfile(mime: String, profile: Int) = encoders(mime).any { info ->
             info.getCapabilitiesForType(mime).profileLevels.any { it.profile == profile }
         }
+
+        /**
+         * Whether the device can make 10-bit HDR (HLG) video from GL: an HEVC encoder with HDR editing
+         * (Android 13+), which takes 10-bit RGBA from a surface, and the Main10 profile.
+         */
+        fun supportsHdr(): Boolean {
+            if (android.os.Build.VERSION.SDK_INT < 33) return false
+            val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
+            return encoders(mime).any { info ->
+                val caps = info.getCapabilitiesForType(mime)
+                caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_HdrEditing) &&
+                    caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
+            }
+        }
+
+        /** Whether a project has HDR video worth exporting as HDR. */
+        fun projectHasHdr(project: Project): Boolean =
+            project.tracks.any { t -> t.clips.any { c -> c.kind == com.videotbd.core.ClipKind.VIDEO && project.mediaById(c.mediaId)?.hdr?.isNotEmpty() == true } }
 
         /** Whether the device can encode HEVC. */
         fun supportsHevc(): Boolean = encoders(MediaFormat.MIMETYPE_VIDEO_HEVC).isNotEmpty()

@@ -42,6 +42,17 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -199,7 +210,7 @@ fun HomeScreen(onOpen: (String) -> Unit) {
             item(span = { GridItemSpan(2) }) { NewProjectCard(onClick = newProject) }
             item(span = { GridItemSpan(2) }) {
                 Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("Projects", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Palette.Text)
+                    Text("Projects", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Palette.Text, modifier = Modifier.semantics { heading() })
                     Spacer(Modifier.width(8.dp))
                     val n = projects?.size ?: 0
                     if (n > 0) Text("$n", color = Palette.Muted, fontSize = 14.sp)
@@ -214,14 +225,17 @@ fun HomeScreen(onOpen: (String) -> Unit) {
                 item(span = { GridItemSpan(2) }) { EmptyState() }
             } else {
                 items(list, key = { it.id }) { s ->
-                    ProjectCard(s, vm, onClick = { onOpen(s.id) }, onLongClick = { menuFor = s }, modifier = Modifier.animateItem())
+                    ProjectCard(
+                        s, vm, onClick = { onOpen(s.id) }, onLongClick = { menuFor = s }, modifier = Modifier.animateItem(),
+                        onRename = { renaming = s }, onDuplicate = { vm.duplicate(s.id) }, onDelete = { deleting = s },
+                    )
                 }
             }
         }
 
         if (importing) {
             Box(Modifier.fillMaxSize().background(Color(0x99000000)).clickable(enabled = true) {}, contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
                     CircularProgressIndicator(color = Palette.Accent)
                     Spacer(Modifier.height(12.dp))
                     Text("Reading media…", color = Palette.Text)
@@ -272,7 +286,7 @@ private fun Header() {
             AppGlyph(Modifier.size(26.dp))
         }
         Spacer(Modifier.width(12.dp))
-        Text("VidGO", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Palette.Text)
+        Text("VidGO", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Palette.Text, modifier = Modifier.semantics { heading() })
     }
 }
 
@@ -294,18 +308,19 @@ fun AppGlyph(modifier: Modifier) {
 @Composable
 private fun NewProjectCard(onClick: () -> Unit) {
     Box(
-        Modifier.fillMaxWidth().height(112.dp).clip(RoundedCornerShape(18.dp))
-            .background(Brush.linearGradient(listOf(Color(0xFF2FB5A3), Color(0xFF1E8C80), Color(0xFF256E8C))))
-            .clickable(onClick = onClick),
+        Modifier.fillMaxWidth().heightIn(min = 112.dp).clip(RoundedCornerShape(18.dp))
+            // Deep enough under white text for 4.5:1 everywhere (5.0:1 at the lightest end).
+            .background(Brush.linearGradient(listOf(Color(0xFF1A7D72), Color(0xFF17716A), Color(0xFF256E8C))))
+            .clickable(role = Role.Button, onClick = onClick),
     ) {
-        Row(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 112.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(56.dp).clip(RoundedCornerShape(16.dp)).background(Color(0x33FFFFFF)), contentAlignment = Alignment.Center) {
                 Icon(Icons.Default.Add, null, tint = Color.White, modifier = Modifier.size(34.dp))
             }
             Spacer(Modifier.width(16.dp))
             Column {
                 Text("New project", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                Text("Pick videos and photos", fontSize = 13.sp, color = Color(0xDDFFFFFF))
+                Text("Pick videos and photos", fontSize = 13.sp, color = Color.White)
             }
         }
     }
@@ -323,9 +338,24 @@ private fun EmptyState() {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ProjectCard(s: ProjectSummary, vm: HomeViewModel, onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier) {
+private fun ProjectCard(
+    s: ProjectSummary, vm: HomeViewModel, onClick: () -> Unit, onLongClick: () -> Unit, modifier: Modifier,
+    onRename: () -> Unit, onDuplicate: () -> Unit, onDelete: () -> Unit,
+) {
     val haptic = com.videotbd.app.ui.rememberHaptics()
-    Column(modifier.combinedClickable(onClick = onClick, onLongClick = { haptic.long(); onLongClick() })) {
+    Column(
+        modifier
+            .combinedClickable(onClickLabel = "Open", onLongClickLabel = "Show options", onClick = onClick, onLongClick = { haptic.long(); onLongClick() })
+            .semantics {
+                // Name first (the duration badge comes first in the layout), and the menu's actions directly.
+                contentDescription = "${s.name}, ${formatDuration(s.durationUs)}, edited ${formatDate(s.modifiedMs)}"
+                customActions = listOf(
+                    CustomAccessibilityAction("Rename") { onRename(); true },
+                    CustomAccessibilityAction("Duplicate") { onDuplicate(); true },
+                    CustomAccessibilityAction("Delete") { onDelete(); true },
+                )
+            },
+    ) {
         Box(Modifier.fillMaxWidth().aspectRatio(0.8f).clip(RoundedCornerShape(14.dp)).background(Palette.Surface1)) {
             val cover by produceState<ImageBitmap?>(null, s.coverMedia?.uri, s.coverSourceUs) {
                 val m = s.coverMedia ?: return@produceState
@@ -346,7 +376,7 @@ private fun ProjectCard(s: ProjectSummary, vm: HomeViewModel, onClick: () -> Uni
 
 @Composable
 private fun MenuRow(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, danger: Boolean = false, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().height(56.dp).clickable(onClick = onClick).padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onClick).padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, tint = if (danger) Palette.Danger else Palette.Text)
         Spacer(Modifier.width(20.dp))
         Text(label, color = if (danger) Palette.Danger else Palette.Text, fontSize = 15.sp)
@@ -383,13 +413,13 @@ private fun AspectSheet(default: String, count: Int, onDismiss: () -> Unit, onPi
     var choice by remember { mutableStateOf(default) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Palette.Bg1) {
         Column(Modifier.padding(horizontal = 20.dp).navigationBarsPadding()) {
-            Text("Aspect ratio", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Palette.Text)
+            Text("Aspect ratio", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Palette.Text, modifier = Modifier.semantics { heading() })
             Text("$count item${if (count == 1) "" else "s"} selected. You can change this later in Canvas.", fontSize = 13.sp, color = Palette.Muted)
             Spacer(Modifier.height(16.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 for ((label, wh) in Canvas.presets) {
                     val sel = label == choice
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { choice = label }.padding(6.dp)) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clip(RoundedCornerShape(10.dp)).selectable(sel, role = Role.RadioButton) { choice = label }.padding(6.dp)) {
                         Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
                             val r = wh.first.toFloat() / wh.second
                             val w = if (r >= 1) 40f else 40f * r

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +33,21 @@ import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import com.videotbd.app.ui.PillMode
+import com.videotbd.app.ui.touchTarget
+import com.videotbd.app.util.spokenTime
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -144,7 +160,7 @@ fun CaptionsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
 
 @Composable
 private fun ToggleChip(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
-    Pill(if (on) "$label ✓" else label, on, { onChange(!on) })
+    Pill(if (on) "$label ✓" else label, on, { onChange(!on) }, mode = PillMode.TOGGLE, semanticLabel = "$label captions")
 }
 
 @Composable
@@ -152,7 +168,7 @@ private fun AutoCaptions(vm: EditorViewModel, p: Project, onDone: () -> Unit) {
     val ctx = LocalContext.current
     val languages = remember { quiet(fallbackLanguages) { captionLanguages() } }
     var lang by remember { mutableStateOf(languages.firstOrNull()?.first ?: "auto") }
-    var size by remember { mutableStateOf("base") }
+    var size by remember { mutableStateOf(com.videotbd.ai.SpeechModels.defaultSize(ctx)) }
     var menuOpen by remember { mutableStateOf(false) }
     var onlySelected by remember { mutableStateOf(false) }
     val sel = vm.selectedClip
@@ -160,8 +176,8 @@ private fun AutoCaptions(vm: EditorViewModel, p: Project, onDone: () -> Unit) {
         SectionLabel("Language")
         Box(Modifier.padding(horizontal = 16.dp)) {
             Row(
-                Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(10.dp)).background(Palette.Surface1).border(1.dp, Palette.Border, RoundedCornerShape(10.dp))
-                    .clickable { menuOpen = true }.padding(horizontal = 14.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(10.dp)).background(Palette.Surface1).border(1.dp, Palette.Border, RoundedCornerShape(10.dp))
+                    .clickable(onClickLabel = "Choose the language", role = Role.DropdownList) { menuOpen = true }.padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(languages.firstOrNull { it.first == lang }?.second ?: lang, color = Palette.Text, modifier = Modifier.weight(1f))
@@ -176,7 +192,8 @@ private fun AutoCaptions(vm: EditorViewModel, p: Project, onDone: () -> Unit) {
             for ((s, label) in listOf("tiny" to "Fast", "base" to "Balanced", "small" to "Accurate")) {
                 val m = remember(s, lang) { quiet(null) { SpeechModels.forLanguage(s, lang) } }
                 val have = m != null && quiet(false) { SpeechModels.isDownloaded(ctx, m) }
-                Pill("$label · ${m?.let { formatBytes(it.sizeBytes) } ?: s}${if (have) " ✓" else ""}", size == s, { size = s })
+                Pill("$label · ${m?.let { formatBytes(it.sizeBytes) } ?: s}${if (have) " ✓" else ""}", size == s, { size = s },
+                    semanticLabel = "$label, ${m?.let { formatBytes(it.sizeBytes) } ?: s}${if (have) ", downloaded" else ""}")
             }
         }
         if (sel != null && sel.hasSound) ToggleRow("Only the selected clip", onlySelected, { onlySelected = it })
@@ -252,6 +269,7 @@ private fun CueList(vm: EditorViewModel, p: Project) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean, playing: Boolean, isLast: Boolean) {
     var text by remember(c.id) { mutableStateOf(c.text) }
@@ -260,24 +278,29 @@ private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean,
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 3.dp).clip(RoundedCornerShape(10.dp))
             .background(if (active) Palette.Surface2 else Palette.Surface1)
             .border(1.dp, if (playing) Palette.Accent else Color.Transparent, RoundedCornerShape(10.dp))
+            // The whole card (not just its small time line) selects the caption and moves the playhead to it.
+            .clickable(onClickLabel = "Go to this caption", role = Role.Button) { vm.pause(); vm.seek(c.startUs, true); vm.select(Selection.CaptionSel(c.id)) }
             .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Text(
             "${formatTime(c.startUs)} – ${formatTime(c.endUs)}", color = if (playing) Palette.Accent else Palette.Muted, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
-            modifier = Modifier.clickable { vm.pause(); vm.seek(c.startUs, true); vm.select(Selection.CaptionSel(c.id)) },
+            modifier = Modifier.semantics { contentDescription = "Caption ${index + 1}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}" + if (playing) ", playing" else "" },
         )
         BasicTextField(
             text,
             { t -> text = t; vm.edit("cap-${c.id}") { pr -> pr.copy(captions = Captions.setText(pr.captions, c.id, t)) } },
             textStyle = TextStyle(color = Palette.Text, fontSize = 15.sp),
             cursorBrush = SolidColor(Palette.Accent),
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).semantics { contentDescription = "Caption ${index + 1} text" },
         )
         if (active) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            // Wraps to two lines when the nudges and the buttons don't fit (narrow screens, large fonts).
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
                 Nudge("Start", { vm.edit { pr -> pr.copy(captions = Captions.retime(pr.captions, c.id, c.startUs - 100_000, c.endUs)) } }, { vm.edit { pr -> pr.copy(captions = Captions.retime(pr.captions, c.id, c.startUs + 100_000, c.endUs)) } })
                 Nudge("End", { vm.edit { pr -> pr.copy(captions = Captions.retime(pr.captions, c.id, c.startUs, c.endUs - 100_000)) } }, { vm.edit { pr -> pr.copy(captions = Captions.retime(pr.captions, c.id, c.startUs, c.endUs + 100_000)) } })
-                Spacer(Modifier.weight(1f))
+              }
+              Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = {
                     val t = vm.playhead.value
                     if (t <= c.startUs || t >= c.endUs) Errors.toast("Move the playhead inside this caption") else vm.edit { pr -> pr.copy(captions = Captions.split(pr.captions, c.id, t)) }
@@ -285,7 +308,8 @@ private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean,
                 IconButton(onClick = { vm.edit { pr -> pr.copy(captions = Captions.mergeNext(pr.captions, c.id)) } }, enabled = !isLast) {
                     Icon(Icons.Default.MergeType, "Merge with next", tint = if (isLast) Palette.Border else Palette.Text)
                 }
-                IconButton(onClick = { vm.edit { pr -> pr.copy(captions = Captions.delete(pr.captions, c.id)) } }) { Icon(Icons.Default.Delete, "Delete", tint = Palette.Text) }
+                IconButton(onClick = { vm.edit { pr -> pr.copy(captions = Captions.delete(pr.captions, c.id)) } }) { Icon(Icons.Default.Delete, "Delete caption", tint = Palette.Text) }
+              }
             }
         }
     }
@@ -293,11 +317,22 @@ private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean,
 
 @Composable
 private fun Nudge(label: String, minus: () -> Unit, plus: () -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 8.dp)) {
-        Text(label, color = Palette.Muted, fontSize = 11.sp)
-        Text("−0.1", color = Palette.Text, fontSize = 12.sp, modifier = Modifier.padding(start = 4.dp).clip(RoundedCornerShape(6.dp)).background(Palette.Bg1).clickable(onClick = minus).padding(horizontal = 6.dp, vertical = 6.dp))
-        Text("+0.1", color = Palette.Text, fontSize = 12.sp, modifier = Modifier.padding(start = 3.dp).clip(RoundedCornerShape(6.dp)).background(Palette.Bg1).clickable(onClick = plus).padding(horizontal = 6.dp, vertical = 6.dp))
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(end = 4.dp)) {
+        Text(label, color = Palette.Muted, fontSize = 11.sp, modifier = Modifier.clearAndSetSemantics {})
+        NudgeButton("−0.1", "$label earlier by 0.1 seconds", minus)
+        NudgeButton("+0.1", "$label later by 0.1 seconds", plus)
     }
+}
+
+/** A small chip with a 48 dp touch target. */
+@Composable
+private fun NudgeButton(text: String, description: String, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    Box(
+        Modifier.touchTarget(src, onClick = onClick).semantics { contentDescription = description }
+            .clip(RoundedCornerShape(6.dp)).background(Palette.Bg1).indication(src, ripple()).padding(horizontal = 6.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(text, color = Palette.Text, fontSize = 12.sp, modifier = Modifier.clearAndSetSemantics {}) }
 }
 
 @Composable
@@ -332,6 +367,7 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
     val bounds = remember(p.captions) { HashMap<Int, Rect>() }
     var rootOffset by remember { mutableStateOf(Offset.Zero) }
     var anchor by remember { mutableIntStateOf(-1) }
+    var lastTapped by remember(p.captions) { mutableIntStateOf(-1) }
     var confirm by remember { mutableStateOf<Pair<String, List<LongRange>>?>(null) }
     var silenceDialog by remember { mutableStateOf(false) }
     var fillerLang by remember { mutableStateOf("en") }
@@ -380,9 +416,17 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
                                 .clip(RoundedCornerShape(4.dp))
                                 .background(if (sel) Palette.Accent else Color.Transparent)
                                 .onGloballyPositioned { bounds[i] = it.boundsInRoot() }
-                                .clickable {
+                                .selectable(sel) {
                                     selected = if (sel) selected - i else selected + i
+                                    lastTapped = i
                                     vm.pause(); vm.seek(w.startUs, true)
+                                }
+                                // Long-press dragging a range has no TalkBack gesture: an action selects from the last word tapped.
+                                .semantics {
+                                    if (lastTapped >= 0 && lastTapped != i) customActions = listOf(CustomAccessibilityAction("Select from the last word to here") {
+                                        selected = (minOf(lastTapped, i)..maxOf(lastTapped, i)).toSet()
+                                        true
+                                    })
                                 }
                                 .padding(horizontal = 3.dp, vertical = 2.dp),
                         )
@@ -436,6 +480,7 @@ fun SilenceDialog(vm: EditorViewModel, p: Project, words: List<com.videotbd.core
                 Text("Minimum pause: %.1f s".format(gap), color = Palette.Text, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                 androidx.compose.material3.Slider(
                     value = gap, onValueChange = { gap = it }, valueRange = 0.3f..3f,
+                    modifier = Modifier.semantics { contentDescription = "Minimum pause"; stateDescription = "%.1f seconds".format(gap) },
                     colors = androidx.compose.material3.SliderDefaults.colors(thumbColor = Palette.Text, activeTrackColor = Palette.Accent, inactiveTrackColor = Palette.Surface2),
                 )
                 Text(if (ranges.isEmpty()) "No pauses that long." else "${ranges.size} pauses · saves ${formatSeconds(saved)}", color = Palette.Text)

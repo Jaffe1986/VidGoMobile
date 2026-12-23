@@ -27,8 +27,11 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Person segmentation with MediaPipe ImageSegmenter: GPU delegate when it works, else CPU. */
-internal class PersonSegmenter(context: Context, model: String = MODEL_MULTICLASS) : AutoCloseable {
+/**
+ * Person segmentation with MediaPipe ImageSegmenter: GPU delegate when it works, else CPU. [model] is an asset
+ * path (the bundled models) or an absolute file path (a downloaded one).
+ */
+internal class PersonSegmenter(context: Context, model: String = MODEL_SELFIE) : AutoCloseable {
     private val segmenter: ImageSegmenter
     val gpu: Boolean
     private val multi: Boolean
@@ -59,7 +62,7 @@ internal class PersonSegmenter(context: Context, model: String = MODEL_MULTICLAS
         gpu = onGpu
         // The multiclass model gives background, hair, body skin, face skin, clothes and others; the selfie model
         // one sigmoid channel for the person.
-        multi = model == MODEL_MULTICLASS
+        multi = model.endsWith(MULTICLASS_FILE)
     }
 
     /** Person probability (0..1) for each pixel of [bitmap] into [out] (bitmap width x height). */
@@ -87,7 +90,8 @@ internal class PersonSegmenter(context: Context, model: String = MODEL_MULTICLAS
 
         /** Base options; on GPU the compiled kernels and serialized model are cached so later runs start fast. */
         fun baseOptions(context: Context, model: String, delegate: Delegate): BaseOptions {
-            val b = BaseOptions.builder().setModelAssetPath(model).setDelegate(delegate)
+            val b = BaseOptions.builder().setDelegate(delegate)
+            if (model.startsWith("/")) b.setModelAssetBuffer(ModelStore.map(File(model))) else b.setModelAssetPath(model)
             if (delegate == Delegate.GPU) {
                 val dir = File(context.cacheDir, "mediapipe_gpu").also { it.mkdirs() }
                 val token = model.substringAfterLast('/').substringBeforeLast('.')
@@ -96,7 +100,9 @@ internal class PersonSegmenter(context: Context, model: String = MODEL_MULTICLAS
             }
             return b.build()
         }
-        const val MODEL_MULTICLASS = "vision/selfie_multiclass_256x256.tflite"
+        /** The multiclass model's file name (downloaded on first use, see ModelStore). */
+        const val MULTICLASS_FILE = "selfie_multiclass_256x256.tflite"
+        /** Bundled: the offline fallback. */
         const val MODEL_SELFIE = "vision/selfie_segmenter.tflite"
     }
 }
@@ -168,12 +174,38 @@ internal object CutoutImpl {
     /** Bump when the analysis changes, so old caches are redone. */
     const val VERSION = 1
 
-    @Volatile var model: String = PersonSegmenter.MODEL_MULTICLASS
+    /** Pins the model (tests): an asset path or an absolute file path; null = the best one available. */
+    @Volatile var model: String? = null
 
+    /** The key of masks made with the better (multiclass) model. */
     fun key(media: MediaItem) = VisionUtil.mediaKey("cut", VERSION, media)
+    /** The key of masks made with the bundled fallback model: a different key, so the editor swaps to the better masks when they are made. */
+    fun lowKey(media: MediaItem) = VisionUtil.mediaKey(LOW_PREFIX, VERSION, media)
+    const val LOW_PREFIX = "cutl"
 
+    fun isLowQuality(key: String) = key.startsWith(LOW_PREFIX + "_")
+
+    /**
+     * The model to segment with and whether it is the fallback: the downloaded multiclass model, else the
+     * bundled selfie model (and the multiclass download starts in the background when online).
+     */
+    fun chooseModel(context: Context): Pair<String, Boolean> {
+        model?.let { return it to !it.endsWith(PersonSegmenter.MULTICLASS_FILE) }
+        val better = ModelStore.SEGMENTER_MULTICLASS
+        if (ModelStore.isDownloaded(context, better)) return ModelStore.file(context, better).path to false
+        ModelStore.downloadInBackground(context, better)
+        return PersonSegmenter.MODEL_SELFIE to true
+    }
+
+    /**
+     * Masks from the better model when it is downloaded (or they are cached already), else from the bundled
+     * model under [lowKey]; analysing again once the better model is there returns the better masks' key.
+     */
     suspend fun analyze(context: Context, media: MediaItem, onProgress: (Float) -> Boolean): String = withContext(Dispatchers.Default) {
-        val key = key(media)
+        val best = key(media)
+        if (model == null && MaskFile.file(context, best).exists()) return@withContext best
+        val (modelPath, fallback) = chooseModel(context)
+        val key = if (fallback) lowKey(media) else best
         val dst = MaskFile.file(context, key)
         if (dst.exists()) return@withContext key
         VisionUtil.lockFor(dst.path).withLock {
@@ -183,8 +215,8 @@ internal object CutoutImpl {
             progress.report(0f, true)
             val tmp = File(dst.path + ".tmp")
             val t0 = System.nanoTime()
-            PersonSegmenter(context, model).use { seg ->
-                Log.i(PersonSegmenter.TAG, "segmenting ${media.uri} on ${if (seg.gpu) "GPU" else "CPU"} (setup ${(System.nanoTime() - t0) / 1_000_000} ms)")
+            PersonSegmenter(context, modelPath).use { seg ->
+                Log.i(PersonSegmenter.TAG, "segmenting ${media.uri} with ${modelPath.substringAfterLast('/')} on ${if (seg.gpu) "GPU" else "CPU"} (setup ${(System.nanoTime() - t0) / 1_000_000} ms)")
                 if (media.kind == MediaKind.IMAGE) analyzeImage(context, media, seg, tmp, dst)
                 else analyzeVideo(context, media, seg, tmp, dst, progress)
             }
