@@ -1,0 +1,5 @@
+# Shell scripts must keep Unix line endings (gradlew runs on Mac/Linux and in CI).
+gradlew text eol=lf
+*.sh text eol=lf
+# Windows batch files keep CRLF.
+*.bat text eol=crlf
