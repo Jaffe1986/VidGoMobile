@@ -173,6 +173,28 @@ class CompositorTest {
     }
 
     @Test
+    fun rotatedPhoneVideoIsShownUpright() {
+        // Stored 320x180 (left half red, right half blue) with a 90° display rotation, as phones store portrait
+        // video. Upright it is 180x320 with red on top and blue at the bottom.
+        val f = File(ctx.cacheDir, "rotated90.mp4")
+        InstrumentationRegistry.getInstrumentation().context.assets.open("rotated90.mp4").use { input -> f.outputStream().use { input.copyTo(it) } }
+        val m = com.videotbd.engine.MediaProbe.probe(ctx, Uri.fromFile(f))!!
+        assertEquals(90, m.rotation)
+        for (reversed in listOf(false, true)) {
+            var p = TimelineEdit.addToMain(Project(canvas = Canvas(180, 320, fill = CanvasFill.BLACK)), listOf(m))
+            if (reversed) p = TimelineEdit.setReversed(p, p.main.clips[0].id, true)
+            withGl { c ->
+                c.setSize(180, 320)
+                c.project = p
+                c.render(500_000)
+                Log.i("CompositorTest", "rotated (reversed=$reversed): top ${pixel(c, 0.5f, 0.2f).toList()} bottom ${pixel(c, 0.5f, 0.8f).toList()}")
+                assertRgb(intArrayOf(255, 0, 0), pixel(c, 0.5f, 0.2f), 40)
+                assertRgb(intArrayOf(0, 0, 255), pixel(c, 0.5f, 0.8f), 40)
+            }
+        }
+    }
+
+    @Test
     fun stabilizationRotatesRigidlyInPixels() = withGl { c ->
         // A rotation-only correction on a 16:9 frame: sampling must keep pixel distances (no shear).
         val aspect = 16f / 9f

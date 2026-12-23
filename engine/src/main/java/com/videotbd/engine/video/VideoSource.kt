@@ -58,6 +58,10 @@ class VideoSource(
             // Ask the decoder for SDR output (tone-mapped by the device, as the camera app's own player does).
             format.setInteger(MediaFormat.KEY_COLOR_TRANSFER_REQUEST, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
+        // Phones store portrait video landscape with a rotation flag. Given the flag, the decoder rotates the
+        // frames itself (the SurfaceTexture matrix then includes it), and the compositor would rotate them again.
+        // The compositor does the rotation, so the decoder must not.
+        format.setInteger(MediaFormat.KEY_ROTATION, 0)
         codec = MediaCodec.createDecoderByType(mime)
         codec.configure(format, surface, null, 0)
         codec.start()
