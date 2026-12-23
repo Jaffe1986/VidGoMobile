@@ -281,6 +281,9 @@ data class Word(
     val probability: Float = 1f,
     /** Set by hand in the word timing editor: kept exactly, never moved by automatic corrections. */
     val manual: Boolean = false,
+    /** The automatic timing from before the first hand edit (-1: never edited), restored by Reset timing. */
+    val autoStartUs: Long = -1,
+    val autoEndUs: Long = -1,
 )
 
 @Serializable

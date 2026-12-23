@@ -260,8 +260,14 @@ object Captions {
      * corrections leave it alone.
      */
     fun setWordTiming(list: List<Caption>, id: String, index: Int, startUs: Long, endUs: Long): List<Caption> = list.map { c ->
-        if (c.id != id || index !in c.words.indices) c else {
-            val ws = normalizeWords(c.words, c.startUs, c.endUs).toMutableList()
+        // Blank words are dropped by normalizeWords, so indices refer to the non-blank words, as the editor shows.
+        val raw = c.words.filter { it.text.isNotBlank() }
+        if (c.id != id || index !in raw.indices) c else {
+            // Remember the automatic timing of any word this edit moves, so Reset can bring it back.
+            val ws = normalizeWords(raw, c.startUs, c.endUs).mapIndexed { k, w ->
+                val r = raw[k]
+                if (r.autoStartUs < 0 && !r.manual) w.copy(autoStartUs = r.startUs, autoEndUs = r.endUs) else w.copy(autoStartUs = r.autoStartUs, autoEndUs = r.autoEndUs)
+            }.toMutableList()
             val minLen = 40_000L
             val lo = if (index > 0) ws[index - 1].startUs + minLen else c.startUs
             val hi = if (index + 1 < ws.size) ws[index + 1].endUs - minLen else c.endUs
@@ -274,9 +280,14 @@ object Captions {
         }
     }
 
-    /** Forgets hand-set timing for a caption's words (back to the automatic timing). */
+    /** Forgets hand-set timing for a caption's words: back to the automatic (transcribed) timing. */
     fun resetWordTiming(list: List<Caption>, id: String): List<Caption> =
-        list.map { c -> if (c.id != id) c else c.copy(words = c.words.map { it.copy(manual = false) }) }
+        list.map { c ->
+            if (c.id != id) c else c.copy(words = c.words.map { w ->
+                if (w.autoStartUs >= 0) w.copy(startUs = w.autoStartUs, endUs = w.autoEndUs, manual = false, autoStartUs = -1, autoEndUs = -1)
+                else w.copy(manual = false)
+            })
+        }
 
     /**
      * The characters of [text] to highlight for word [index]: by position when the text has as many words as

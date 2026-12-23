@@ -188,4 +188,30 @@ class CaptionsTest {
         assertTrue(run.last().startUs < s(52.62))
         assertTrue(n.zipWithNext().all { (a, b) -> b.startUs > a.startUs })
     }
+
+    @Test
+    fun handTimingAndResetRestoresTheTranscribedTimes() {
+        val words = listOf(w("everybody's", 1.2, 1.5), w("fed", 1.6, 2.0), w("goats", 7.08, 7.26), w("are", 7.26, 7.52), w("fed", 7.52, 8.0))
+        val orig = listOf(Caption(id = "c", startUs = s(1.2), endUs = s(8.3), text = "everybody's fed goats are fed", words = words))
+        var list = Captions.setWordTiming(orig, "c", 1, s(1.5), s(1.8))
+        val fed = list[0].words[1]
+        assertTrue(fed.manual)
+        assertEquals(s(1.5), fed.startUs); assertEquals(s(1.8), fed.endUs)
+        // The overlapped neighbour was shortened, and both remember where they were.
+        assertEquals(s(1.5), list[0].words[0].endUs)
+        assertEquals(s(1.6), fed.autoStartUs)
+        // A pause after a hand-set end: nothing is highlighted between 1.8 and 7.08 s (lead 0).
+        val n = Captions.normalizeWords(list[0].words, s(1.2), s(8.3))
+        assertEquals(-1, Captions.activeWord(n, s(3.0), 0))
+        assertEquals(1, Captions.activeWord(n, s(1.6), 0))
+        // Reset brings back the transcribed times.
+        list = Captions.resetWordTiming(list, "c")
+        assertEquals(s(1.6), list[0].words[1].startUs)
+        assertEquals(s(2.0), list[0].words[1].endUs)
+        assertEquals(s(1.5), list[0].words[0].endUs)
+        assertTrue(list[0].words.none { it.manual })
+        // Blank words don't shift the indices.
+        val withBlank = listOf(orig[0].copy(words = listOf(w(" ", 1.2, 1.2)) + words))
+        assertEquals("fed", Captions.setWordTiming(withBlank, "c", 1, s(1.5), s(1.8))[0].words[1].text)
+    }
 }

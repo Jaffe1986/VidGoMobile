@@ -207,6 +207,7 @@ fun ValueSlider(
 fun spokenValue(shown: String): String = when {
     shown == "-inf" -> "silent"
     shown.endsWith(" dB") -> shown.removeSuffix(" dB").removePrefix("+") + " decibels"
+    shown.endsWith(" ms") -> shown.removeSuffix(" ms") + " milliseconds"
     Regex("^-?[0-9.]+s$").matches(shown) -> shown.dropLast(1) + " seconds"
     shown.endsWith("°") -> shown.dropLast(1) + " degrees"
     shown.endsWith("x") && shown.dropLast(1).toFloatOrNull() != null -> shown.dropLast(1) + " times"

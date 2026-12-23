@@ -111,6 +111,7 @@ import com.videotbd.core.Transcript
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 private val fallbackLanguages = listOf("auto" to "Auto-detect", "en" to "English")
 
@@ -244,6 +245,13 @@ private fun CueList(vm: EditorViewModel, p: Project) {
     val selId = (selection as? Selection.CaptionSel)?.id
     val list = rememberLazyListState()
     LaunchedEffect(current, playing) { if (playing && current >= 0) list.animateScrollToItem(maxOf(0, current - 1)) }
+    // The word timing editor of one caption, in place of the list.
+    var timingFor by remember { mutableStateOf<String?>(null) }
+    val timingIndex = caps.indexOfFirst { it.id == timingFor }
+    if (timingIndex >= 0) {
+        WordTimingEditor(vm, p, caps[timingIndex], timingIndex, onBack = { timingFor = null })
+        return
+    }
     Column {
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
             GhostButton("Add at playhead", icon = Icons.Default.Add, onClick = {
@@ -260,10 +268,18 @@ private fun CueList(vm: EditorViewModel, p: Project) {
             Text("No captions yet. Use Auto, import an SRT, or add one.", color = Palette.Muted, modifier = Modifier.padding(16.dp))
             return@Column
         }
+        if (caps.any { it.words.isNotEmpty() }) Text(
+            "Select a caption, then Word timing: tap a word to fine-tune when it highlights",
+            color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp),
+        )
         LazyColumn(state = list, modifier = Modifier.fillMaxWidth().height(300.dp)) {
             itemsIndexed(caps, key = { _, c -> c.id }) { i, c ->
                 val active = c.id == selId || (selId == null && i == current)
-                CueRow(vm, c, i, active, i == current, isLast = i == caps.lastIndex)
+                CueRow(vm, c, i, active, i == current, isLast = i == caps.lastIndex, onWordTiming = {
+                    vm.pause()
+                    vm.select(Selection.CaptionSel(c.id))
+                    timingFor = c.id
+                })
             }
         }
     }
@@ -271,7 +287,7 @@ private fun CueList(vm: EditorViewModel, p: Project) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean, playing: Boolean, isLast: Boolean) {
+private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean, playing: Boolean, isLast: Boolean, onWordTiming: () -> Unit) {
     var text by remember(c.id) { mutableStateOf(c.text) }
     LaunchedEffect(c.text) { if (c.text != text) text = c.text }
     Column(
@@ -301,6 +317,7 @@ private fun CueRow(vm: EditorViewModel, c: Caption, index: Int, active: Boolean,
                 Nudge("End", { vm.edit { pr -> pr.copy(captions = Captions.retime(pr.captions, c.id, c.startUs, c.endUs - 100_000)) } }, { vm.edit { pr -> pr.copy(captions = Captions.retime(pr.captions, c.id, c.startUs, c.endUs + 100_000)) } })
               }
               Row(verticalAlignment = Alignment.CenterVertically) {
+                NudgeButton("Word timing", "Word timing for caption ${index + 1}", onWordTiming)
                 IconButton(onClick = {
                     val t = vm.playhead.value
                     if (t <= c.startUs || t >= c.endUs) Errors.toast("Move the playhead inside this caption") else vm.edit { pr -> pr.copy(captions = Captions.split(pr.captions, c.id, t)) }
@@ -326,7 +343,7 @@ private fun Nudge(label: String, minus: () -> Unit, plus: () -> Unit) {
 
 /** A small chip with a 48 dp touch target. */
 @Composable
-private fun NudgeButton(text: String, description: String, onClick: () -> Unit) {
+internal fun NudgeButton(text: String, description: String, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     Box(
         Modifier.touchTarget(src, onClick = onClick).semantics { contentDescription = description }
@@ -347,6 +364,12 @@ private fun CaptionStylePanel(vm: EditorViewModel, p: Project) {
         ColorSwatches(s.textColor, { c -> set(null) { it.copy(textColor = c) } })
         ToggleRow("Word highlight", s.wordHighlight, { on -> set(null) { it.copy(wordHighlight = on) } }, sub = "Karaoke-style, from word timings")
         if (s.wordHighlight) ColorSwatches(s.highlightColor, { c -> set(null) { it.copy(highlightColor = c) } })
+        // How early a word lights up before it is spoken (only used with the word highlight).
+        ValueSlider(
+            "Highlight lead", s.highlightLeadMs.toFloat(), 0f..600f,
+            { v -> set { it.copy(highlightLeadMs = ((v / 10f).roundToInt() * 10).coerceIn(0, 600)) } }, { vm.seal() },
+            { "%.0f ms".format(it) }, enabled = s.wordHighlight, steps = 59,
+        )
         ToggleRow("Outline", s.outline, { on -> set(null) { it.copy(outline = on) } })
         ToggleRow("Uppercase", s.uppercase, { on -> set(null) { it.copy(uppercase = on) } })
         SectionLabel("Font")
