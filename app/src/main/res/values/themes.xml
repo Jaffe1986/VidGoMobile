@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.VideoTBD" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#FF16171A</item>
+        <item name="android:statusBarColor">#FF16171A</item>
+        <item name="android:navigationBarColor">#FF16171A</item>
+    </style>
+</resources>

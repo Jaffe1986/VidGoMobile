@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VideoTBD icon artwork (resources/icons/app/videotbd.svg): three timeline clips crossed by a playhead. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="256" android:viewportHeight="256">
+    <group android:pivotX="128" android:pivotY="128" android:scaleX="0.8" android:scaleY="0.8"
+        android:translateX="-1" android:translateY="6">
+        <path android:fillColor="#FF2FB5A3" android:pathData="M47,72h104a9,9 0,0 1,9 9v14a9,9 0,0 1,-9 9h-104a9,9 0,0 1,-9 -9v-14a9,9 0,0 1,9 -9z"/>
+        <path android:fillColor="#FF8E7CF0" android:pathData="M107,114h104a9,9 0,0 1,9 9v14a9,9 0,0 1,-9 9h-104a9,9 0,0 1,-9 -9v-14a9,9 0,0 1,9 -9z"/>
+        <path android:fillColor="#FFF2A541" android:pathData="M47,156h134a9,9 0,0 1,9 9v14a9,9 0,0 1,-9 9h-134a9,9 0,0 1,-9 -9v-14a9,9 0,0 1,9 -9z"/>
+        <path android:fillColor="#FFF4F6F8" android:pathData="M140,54a5,5 0,0 1,5 5v140a5,5 0,0 1,-10 0v-140a5,5 0,0 1,5 -5z"/>
+        <path android:fillColor="#FFF4F6F8" android:pathData="M121,40H159L140,62Z"/>
+    </group>
+</vector>

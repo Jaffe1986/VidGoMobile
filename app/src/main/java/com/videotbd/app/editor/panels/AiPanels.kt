@@ -1,0 +1,416 @@
+package com.videotbd.app.editor.panels
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.PersonRemove
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeDown
+import androidx.compose.material.icons.filled.Vibration
+import androidx.compose.material.icons.filled.SpaceBar
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.videotbd.app.editor.EditorViewModel
+import com.videotbd.app.editor.Panel
+import com.videotbd.app.media.VoiceRecorder
+import com.videotbd.app.ui.AccentButton
+import com.videotbd.app.ui.GhostButton
+import com.videotbd.app.ui.PanelScaffold
+import com.videotbd.app.ui.Pill
+import com.videotbd.app.ui.PillRow
+import com.videotbd.app.ui.SectionLabel
+import com.videotbd.app.ui.ToggleRow
+import com.videotbd.app.ui.ValueSlider
+import com.videotbd.app.ui.theme.Palette
+import com.videotbd.app.util.Errors
+import com.videotbd.app.util.formatBytes
+import com.videotbd.app.util.formatSeconds
+import com.videotbd.app.util.formatTime
+import com.videotbd.app.util.safe
+import com.videotbd.core.Clip
+import com.videotbd.core.ClipKind
+import com.videotbd.core.Cutout
+import com.videotbd.core.Denoise
+import com.videotbd.core.Ducking
+import com.videotbd.core.MediaItem
+import com.videotbd.core.MediaKind
+import com.videotbd.core.Project
+import com.videotbd.core.TimelineEdit
+import com.videotbd.core.TrackKind
+import com.videotbd.core.Transcript
+import com.videotbd.engine.MediaProbe
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+
+// ---- voice-over ------------------------------------------------------------------------------------
+
+@Composable
+fun VoiceOverPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val recorder = remember { VoiceRecorder(ctx) }
+    var countdown by remember { mutableIntStateOf(0) }
+    var recording by remember { mutableStateOf(false) }
+    var level by remember { mutableFloatStateOf(0f) }
+    var startUs by remember { mutableStateOf(0L) }
+    var playAlong by remember { mutableStateOf(true) }
+    val playhead by vm.playhead.collectAsState()
+    val shown by animateFloatAsState(level, label = "level")
+
+    fun stop() {
+        if (!recording) return
+        recording = false
+        vm.pause()
+        val r = recorder.stop() ?: return
+        val (file, dur) = r
+        if (dur < 200_000) { file.delete(); Errors.toast("Too short"); return }
+        val n = (p.media.count { it.name.startsWith("Voice-over") } + 1)
+        val m = MediaItem(uri = Uri.fromFile(file).toString(), name = "Voice-over $n", kind = MediaKind.AUDIO, durationUs = dur, hasAudio = true)
+        vm.addRecording(m, startUs)
+        vm.openPanel(null)
+    }
+
+    fun begin() {
+        scope.launch {
+            vm.pause()
+            for (i in 3 downTo 1) { countdown = i; delay(800) }
+            countdown = 0
+            startUs = vm.playhead.value
+            try {
+                recorder.start { l -> level = l }
+                recording = true
+                if (playAlong) vm.togglePlay()
+            } catch (e: Exception) {
+                Errors.toast(e.message ?: "Couldn't start recording")
+            }
+        }
+    }
+
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) begin() else Errors.toast("Microphone permission is needed for voice-over")
+    }
+
+    DisposableEffect(Unit) { onDispose { if (recording) recorder.stop() } }
+
+    PanelScaffold("Voice-over", close) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                when {
+                    countdown > 0 -> "$countdown"
+                    recording -> formatTime(playhead - startUs + 0)
+                    else -> "Records from ${formatTime(playhead)}"
+                },
+                color = if (countdown > 0) Palette.Accent else Palette.Text, fontSize = if (countdown > 0) 40.sp else 16.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(12.dp))
+            // Level meter.
+            Box(Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(5.dp)).background(Palette.Surface2)) {
+                Box(Modifier.fillMaxWidth(if (recording) shown else 0f).fillMaxHeight().background(if (shown > 0.9f) Palette.Danger else Palette.Accent))
+            }
+            Spacer(Modifier.height(16.dp))
+            Box(
+                Modifier.size(76.dp).clip(CircleShape).background(if (recording) Palette.Danger else Palette.Surface1).border(3.dp, Palette.Text, CircleShape)
+                    .clickable(enabled = countdown == 0) {
+                        if (recording) stop()
+                        else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) begin()
+                        else permission.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(if (recording) Icons.Default.Stop else Icons.Default.Mic, if (recording) "Stop" else "Record", tint = if (recording) Color.White else Palette.Danger, modifier = Modifier.size(36.dp))
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(if (recording) "Tap to stop" else "Tap to record", color = Palette.Muted, fontSize = 12.sp)
+        }
+        ToggleRow("Play the video while recording", playAlong, { playAlong = it }, sub = "Use headphones to keep the sound out of the mic", enabled = !recording)
+    }
+}
+
+// ---- AI tools menu ---------------------------------------------------------------------------------
+
+private data class AiItem(val icon: ImageVector, val title: String, val sub: String, val enabled: Boolean = true, val onClick: () -> Unit)
+
+@Composable
+fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
+    var silence by remember { mutableStateOf(false) }
+    var fillers by remember { mutableStateOf<List<LongRange>?>(null) }
+    var normalize by remember { mutableStateOf(false) }
+    val sel = vm.selectedClip
+    val visualSel = sel?.takeIf { it.kind == ClipKind.VIDEO || it.kind == ClipKind.IMAGE }
+    val words = remember(p.captions) { Transcript.words(p) }
+    val music = p.tracks.filter { it.kind == TrackKind.AUDIO }.flatMap { it.clips }
+
+    val items = listOf(
+        AiItem(Icons.Default.ClosedCaption, "Auto captions", "Speech to captions, on the phone") { vm.openPanel(Panel.Captions) },
+        AiItem(Icons.Default.SpaceBar, "Remove silences", if (words.isEmpty()) "Finds pauses in the speech" else "Uses the captions' timing") {
+            if (words.isNotEmpty()) silence = true else silencesFromSpeech(vm)
+        },
+        AiItem(Icons.Default.ContentCut, "Remove fillers", "Um, uh, like…", enabled = words.isNotEmpty()) { fillers = Transcript.fillerRanges(words) },
+        AiItem(Icons.Default.CleaningServices, "Clean all audio", "Noise reduction on every clip with sound") {
+            vm.edit { pr ->
+                pr.copy(tracks = pr.tracks.map { t -> t.copy(clips = t.clips.map { c -> if (c.hasSound) c.copy(audio = c.audio.copy(denoise = (c.audio.denoise ?: Denoise()).copy(enabled = true))) else c }) })
+            }
+            Errors.toast("Clean audio is on for every clip")
+        },
+        AiItem(Icons.Default.VolumeDown, "Auto-duck music", "Lowers music under speech", enabled = music.isNotEmpty()) { autoDuck(vm) },
+        AiItem(Icons.Default.Hearing, "Normalize loudness", "Even levels for streaming or broadcast") { normalize = true },
+        AiItem(Icons.Default.GraphicEq, "Beat sync", "Find beats, cut to the music", enabled = music.isNotEmpty()) {
+            val m = music.first()
+            vm.selectClip(m.id)
+            vm.openPanel(Panel.Beats)
+            if (m.beatsUs.isEmpty()) detectBeats(vm, m.id)
+        },
+        AiItem(Icons.Default.PersonRemove, "Background removal", "Cut out people", enabled = visualSel != null) { vm.openPanel(Panel.Cutout) },
+        AiItem(Icons.Default.CenterFocusStrong, "Auto-reframe", "Keep the subject in frame", enabled = visualSel != null) { Jobs.autoReframe(vm, visualSel!!.id) },
+        AiItem(Icons.Default.Vibration, "Stabilize", "Smooth shaky video", enabled = sel?.kind == ClipKind.VIDEO) { vm.openPanel(Panel.Stabilize) },
+        AiItem(Icons.Default.RecordVoiceOver, "Text to speech", "A voice from text") { vm.openPanel(Panel.Tts("")) },
+    )
+    PanelScaffold("AI tools", close) {
+        Scroll {
+            for (it in items) AiRow(it)
+            if (visualSel == null) Text("Select a clip for background removal, reframe and stabilize.", color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(16.dp))
+        }
+    }
+    if (silence) SilenceDialog(vm, p, words) { silence = false }
+    fillers?.let { ranges ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { fillers = null },
+            title = { Text("Remove fillers?") },
+            text = { Text(if (ranges.isEmpty()) "No filler words found." else "${ranges.size} found · saves ${formatSeconds(ranges.sumOf { it.last - it.first })}") },
+            confirmButton = { androidx.compose.material3.TextButton(enabled = ranges.isNotEmpty(), onClick = { vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }; fillers = null }) { Text("Remove") } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { fillers = null }) { Text("Cancel") } },
+            containerColor = Palette.Surface1,
+        )
+    }
+    if (normalize) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { normalize = false },
+            title = { Text("Normalize loudness") },
+            text = {
+                Column {
+                    Text("Sets the whole mix to a loudness target.", color = Palette.Muted, fontSize = 13.sp)
+                    for ((label, lufs) in loudnessTargets()) {
+                        Text(label, color = Palette.Text, modifier = Modifier.fillMaxWidth().clickable { normalize = false; normalizeMix(vm, lufs) }.padding(vertical = 12.dp))
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { normalize = false }) { Text("Cancel") } },
+            containerColor = Palette.Surface1,
+        )
+    }
+}
+
+@Composable
+private fun AiRow(it: AiItem) {
+    Row(
+        Modifier.fillMaxWidth().height(60.dp).clickable(enabled = it.enabled, onClick = it.onClick).padding(horizontal = 16.dp).alpha(if (it.enabled) 1f else 0.4f),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(Palette.Surface1), contentAlignment = Alignment.Center) {
+            Icon(it.icon, null, tint = Palette.Accent, modifier = Modifier.size(22.dp))
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(it.title, color = Palette.Text, fontSize = 15.sp)
+            Text(it.sub, color = Palette.Muted, fontSize = 12.sp)
+        }
+    }
+}
+
+private fun normalizeMix(vm: EditorViewModel, lufs: Double) {
+    val p0 = vm.current ?: return
+    Jobs.run(vm, "Normalize loudness", "normalize", { ctx, pr -> com.videotbd.ai.Loudness.normalizeMix(ctx, p0, lufs) { pr.report(it) } }) { r ->
+        val out = r as? Project ?: return@run
+        val gains = out.tracks.flatMap { it.clips }.associate { it.id to it.audio.normalizeDb }
+        vm.edit { p -> p.copy(tracks = p.tracks.map { t -> t.copy(clips = t.clips.map { c -> gains[c.id]?.let { g -> c.copy(audio = c.audio.copy(normalizeDb = g)) } ?: c }) }) }
+        Errors.toast("Mix normalized to %.0f LUFS".format(lufs))
+    }
+}
+
+/** Ducks music under speech: from the captions when there are some, otherwise from voice activity. */
+private fun autoDuck(vm: EditorViewModel) {
+    val p0 = vm.current ?: return
+    if (p0.captions.isNotEmpty()) {
+        vm.edit { Ducking.duckMusic(it, Ducking.speechFromCaptions(it)) }
+        Errors.toast("Music ducked under speech")
+        return
+    }
+    Jobs.run(vm, "Finding speech", "speech", { ctx, pr -> com.videotbd.ai.SpeechDetect.speechRanges(ctx, p0) { pr.report(it) } }) { r ->
+        @Suppress("UNCHECKED_CAST")
+        val speech = r as? List<LongRange> ?: return@run
+        if (speech.isEmpty()) { Errors.toast("No speech found"); return@run }
+        vm.edit { Ducking.duckMusic(it, speech) }
+        Errors.toast("Music ducked under speech")
+    }
+}
+
+/** Silence removal without captions: the gaps between detected speech. */
+private fun silencesFromSpeech(vm: EditorViewModel) {
+    val p0 = vm.current ?: return
+    Jobs.run(vm, "Finding speech", "speech", { ctx, pr -> com.videotbd.ai.SpeechDetect.speechRanges(ctx, p0) { pr.report(it) } }) { r ->
+        @Suppress("UNCHECKED_CAST")
+        val speech = r as? List<LongRange> ?: return@run
+        if (speech.isEmpty()) { Errors.toast("No speech found"); return@run }
+        // Treat each speech range as a "word" so Transcript.silenceRanges applies the same gaps and padding.
+        val words = speech.map { com.videotbd.core.Word("", it.first, it.last) }
+        val ranges = Transcript.silenceRanges(words, p0.durationUs)
+        if (ranges.isEmpty()) { Errors.toast("No long pauses"); return@run }
+        vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }
+        Errors.toast("Removed ${ranges.size} pauses · ${formatSeconds(ranges.sumOf { it.last - it.first })}")
+    }
+}
+
+// ---- background removal and stabilize (vision) ------------------------------------------------------
+
+@Composable
+fun CutoutPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
+    val cut = c.cutout
+    val ready = cut != null && cut.maskCacheKey.isNotEmpty()
+    PanelScaffold("Background removal", close) {
+        ToggleRow("Remove background", cut?.enabled == true && ready, { on ->
+            if (!on) vm.editClip { it.copy(cutout = it.cutout?.copy(enabled = false)) }
+            else if (ready) vm.editClip { it.copy(cutout = it.cutout!!.copy(enabled = true)) }
+            else analyzeCutout(vm, p, c)
+        }, sub = if (ready) "Layers below, or the canvas background, show through" else "Finds people in the clip (takes a while for long videos)")
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+private fun analyzeCutout(vm: EditorViewModel, p: Project, c: Clip) {
+    val m = p.mediaById(c.mediaId) ?: return
+    Jobs.run(vm, "Removing background", "cutout", { ctx, pr -> com.videotbd.vision.Cutout.analyze(ctx, m) { pr.report(it) } }) { r ->
+        val key = r as? String ?: return@run
+        vm.edit { pr -> TimelineEdit.updateClip(pr, c.id) { it.copy(cutout = Cutout(enabled = true, maskCacheKey = key)) } }
+    }
+}
+
+@Composable
+fun StabilizePanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
+    val ready = c.stabilizeKey.isNotEmpty()
+    PanelScaffold("Stabilize", close) {
+        ToggleRow("Stabilize", ready && c.stabilizeStrength > 0f, { on ->
+            if (!on) vm.editClip { it.copy(stabilizeStrength = 0f) }
+            else if (ready) vm.editClip { it.copy(stabilizeStrength = 0.6f) }
+            else {
+                val m = p.mediaById(c.mediaId) ?: return@ToggleRow
+                Jobs.run(vm, "Stabilizing", "stabilize", { ctx, pr -> com.videotbd.vision.Stabilizer.analyze(ctx, m) { pr.report(it) } }) { r ->
+                    val key = r as? String ?: return@run
+                    vm.edit { pr -> TimelineEdit.updateClip(pr, c.id) { it.copy(stabilizeKey = key, stabilizeStrength = 0.6f) } }
+                }
+            }
+        }, sub = if (ready) "Higher strength is smoother but zooms in more" else "Analyses the camera motion first")
+        ValueSlider("Strength", c.stabilizeStrength * 100, 0f..100f, { v -> vm.editClip("stab-${c.id}") { it.copy(stabilizeStrength = v / 100) } }, { vm.seal() }, { "%.0f%%".format(it) }, enabled = ready)
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+// ---- text to speech --------------------------------------------------------------------------------
+
+@Composable
+fun TtsPanel(vm: EditorViewModel, initial: String, close: () -> Unit) {
+    val ctx = LocalContext.current
+    var text by remember(initial) { mutableStateOf(initial) }
+    var voices by remember { mutableStateOf<List<com.videotbd.vision.Tts.Voice>?>(null) }
+    var voiceId by remember { mutableStateOf<String?>(null) }
+    var speed by remember { mutableFloatStateOf(1f) }
+    LaunchedEffect(Unit) {
+        voices = safe("Text to speech", emptyList()) { com.videotbd.vision.Tts.voices(ctx) }
+        voiceId = voices?.firstOrNull { it.installed }?.id ?: voices?.firstOrNull()?.id
+    }
+    PanelScaffold("Text to speech", close) {
+        Scroll {
+            OutlinedTextField(
+                text, { text = it }, placeholder = { Text("Type what to say", color = Palette.Muted) },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), minLines = 2, maxLines = 5,
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Palette.Accent, unfocusedBorderColor = Palette.Border, cursorColor = Palette.Accent),
+            )
+            SectionLabel("Voice")
+            val vs = voices
+            when {
+                vs == null -> Text("Loading voices…", color = Palette.Muted, modifier = Modifier.padding(horizontal = 16.dp))
+                vs.isEmpty() -> Text("No voices available yet.", color = Palette.Muted, modifier = Modifier.padding(horizontal = 16.dp))
+                else -> PillRow {
+                    for (v in vs) Pill(v.name + (if (v.neural) " ✦" else "") + (if (!v.installed) " · ${formatBytes(v.sizeBytes)}" else ""), v.id == voiceId, { voiceId = v.id })
+                }
+            }
+            ValueSlider("Speed", speed, 0.5f..2f, { speed = it }, display = { "%.2fx".format(it) })
+            Row(Modifier.padding(16.dp)) {
+                AccentButton("Add to timeline", enabled = text.isNotBlank() && voiceId != null, onClick = {
+                    val v = vs?.firstOrNull { it.id == voiceId } ?: return@AccentButton
+                    speak(vm, text.trim(), v, speed)
+                })
+            }
+        }
+    }
+}
+
+private fun speak(vm: EditorViewModel, text: String, voice: com.videotbd.vision.Tts.Voice, speed: Float) {
+    val at = vm.playhead.value
+    fun synth() {
+        Jobs.run(vm, "Text to speech", "tts", { ctx, pr ->
+            pr.report(0.1f)
+            val f: File = com.videotbd.vision.Tts.synthesize(ctx, text, voice, speed)
+            pr.report(0.9f)
+            MediaProbe.probe(ctx, Uri.fromFile(f))?.copy(kind = MediaKind.AUDIO, name = "Speech: " + text.take(24))
+        }) { r ->
+            val m = r as? MediaItem
+            if (m == null) Errors.toast("Couldn't read the speech audio") else vm.addRecording(m, at)
+        }
+    }
+    if (voice.installed) synth()
+    else Jobs.run(vm, "Downloading voice", "voice", { ctx, pr -> com.videotbd.vision.Tts.download(ctx, voice) { pr.report(it) } }) { synth() }
+}

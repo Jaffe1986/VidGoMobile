@@ -1,0 +1,476 @@
+package com.videotbd.app.editor
+
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign as UiTextAlign
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.videotbd.app.ui.rememberHaptics
+import com.videotbd.app.ui.theme.Palette
+import com.videotbd.core.Captions
+import com.videotbd.core.ChromaKey
+import com.videotbd.core.Clip
+import com.videotbd.core.ClipKind
+import com.videotbd.core.Keyframes
+import com.videotbd.core.MediaKind
+import com.videotbd.core.Project
+import com.videotbd.core.Speed
+import com.videotbd.core.TextAlign
+import com.videotbd.core.TimelineEdit
+import com.videotbd.core.TrackKind
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sin
+
+/** A layer's box on the preview, in preview pixels: centre, size and rotation (degrees). */
+data class LayerBox(val cx: Float, val cy: Float, val w: Float, val h: Float, val rot: Float) {
+    fun contains(p: Offset, slop: Float = 0f): Boolean {
+        val r = Math.toRadians(-rot.toDouble())
+        val dx = p.x - cx
+        val dy = p.y - cy
+        val lx = dx * cos(r) - dy * sin(r)
+        val ly = dx * sin(r) + dy * cos(r)
+        return abs(lx) <= w / 2 + slop && abs(ly) <= h / 2 + slop
+    }
+
+    fun corner(sx: Float, sy: Float): Offset {
+        val r = Math.toRadians(rot.toDouble())
+        val lx = sx * w / 2
+        val ly = sy * h / 2
+        return Offset((cx + lx * cos(r) - ly * sin(r)).toFloat(), (cy + lx * sin(r) + ly * cos(r)).toFloat())
+    }
+}
+
+fun textStyleFor(c: Clip, viewH: Float, density: Density): TextStyle {
+    val s = c.text ?: com.videotbd.core.TextStyle()
+    val px = max(4f, s.size * viewH)
+    return TextStyle(
+        fontSize = with(density) { px.toSp() },
+        fontWeight = if (s.bold) FontWeight.Bold else FontWeight.Normal,
+        fontStyle = if (s.italic) FontStyle.Italic else FontStyle.Normal,
+        color = Color(s.fill),
+        letterSpacing = (s.letterSpacing).em(),
+        lineHeight = with(density) { (px * 1.17f * s.lineSpacing).toSp() },
+        textAlign = when (s.align) { TextAlign.LEFT -> UiTextAlign.Left; TextAlign.CENTER -> UiTextAlign.Center; TextAlign.RIGHT -> UiTextAlign.Right },
+    )
+}
+
+private fun Float.em() = androidx.compose.ui.unit.TextUnit(this, androidx.compose.ui.unit.TextUnitType.Em)
+
+/** Where a clip's layer is at clip time [t], in a preview of [vw] x [vh] pixels. */
+fun layerBox(p: Project, c: Clip, t: Long, vw: Float, vh: Float, measurer: TextMeasurer, density: Density): LayerBox? {
+    if (!c.hasPicture) return null
+    val tr = c.transform
+    val scale = tr.scale.at(t)
+    val (bw, bh) = when (c.kind) {
+        ClipKind.TEXT -> {
+            val s = c.text ?: return null
+            val lay = measurer.measure(s.text.ifEmpty { " " }, textStyleFor(c, vh, density), constraints = Constraints(maxWidth = max(1, (vw * 0.9f).toInt())))
+            val pad = if (s.background) s.backgroundPadding * s.size * vh * 2 else 0f
+            (lay.size.width + pad) to (lay.size.height + pad)
+        }
+        ClipKind.ADJUSTMENT, ClipKind.COLOR -> vw to vh
+        else -> {
+            val m = p.mediaById(c.mediaId) ?: return null
+            val sideways = m.rotation % 180 != 0
+            var w0 = (if (sideways) m.height else m.width).toFloat()
+            var h0 = (if (sideways) m.width else m.height).toFloat()
+            if (w0 <= 0 || h0 <= 0) { w0 = vw; h0 = vh }
+            w0 *= (1 - c.crop.left - c.crop.right).coerceAtLeast(0.05f)
+            h0 *= (1 - c.crop.top - c.crop.bottom).coerceAtLeast(0.05f)
+            val fit = min(vw / w0, vh / h0)
+            (w0 * fit) to (h0 * fit)
+        }
+    }
+    return LayerBox(tr.x.at(t) * vw, tr.y.at(t) * vh, bw * scale, bh * scale, tr.rotation.at(t))
+}
+
+/** Picture layers showing at [time], bottom first. */
+fun visibleLayers(p: Project, time: Long): List<Clip> {
+    val out = mutableListOf<Clip>()
+    p.main.clips.firstOrNull { time >= it.startUs && time < it.endUs }?.let { out.add(it) }
+    for (t in p.tracks) {
+        if (t.kind == TrackKind.MAIN || t.kind == TrackKind.AUDIO || t.hidden) continue
+        t.clips.firstOrNull { time >= it.startUs && time < it.endUs && it.hasPicture }?.let { out.add(it) }
+    }
+    return out
+}
+
+/**
+ * The preview: the engine renders into a SurfaceView letterboxed to the canvas aspect. Over it, the selected
+ * layer's box with handles; drag moves, pinch scales, two fingers rotate, the corner handle scales and rotates,
+ * with guides snapping to the centre (haptic tick). Tapping selects a layer; tapping the selected text edits it.
+ */
+@Composable
+fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modifier, interactive: Boolean = true, onEditText: () -> Unit) {
+    val playhead by vm.playhead.collectAsState()
+    val selection by vm.selection.collectAsState()
+    val eyedropper by vm.eyedropper.collectAsState()
+    val density = LocalDensity.current
+    val measurer = rememberTextMeasurer(cacheSize = 16)
+    val haptics = rememberHaptics()
+    val projectState = rememberUpdatedState(project)
+    val selState = rememberUpdatedState(selection)
+    val eyeState = rememberUpdatedState(eyedropper)
+    val onEditState = rememberUpdatedState(onEditText)
+    var guideX by remember { mutableStateOf(false) }
+    var guideY by remember { mutableStateOf(false) }
+    var guideR by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(modifier.background(Palette.Bg0), contentAlignment = Alignment.Center) {
+        val aspect = project.canvas.aspect
+        val bw = constraints.maxWidth.toFloat()
+        val bh = constraints.maxHeight.toFloat()
+        val (vw, vh) = if (bw / bh > aspect) (bh * aspect) to bh else bw to (bw / aspect)
+        val wDp = with(density) { vw.toDp() }
+        val hDp = with(density) { vh.toDp() }
+        val left = (bw - vw) / 2
+        val top = (bh - vh) / 2
+
+        Box(Modifier.size(wDp, hDp).background(Color.Black)) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {}
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                vm.player.attachSurface(holder.surface, width, height)
+                            }
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                vm.player.detachSurface()
+                            }
+                        })
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        // Overlay: fallback picture (while the engine can't render), selection box, guides.
+        Canvas(
+            Modifier.fillMaxSize().clipToBounds().pointerInput(interactive) {
+                if (!interactive) {
+                    awaitEachGesture {
+                        val d = awaitFirstDown()
+                        val up = waitUpOrSlop(d.id, viewConfiguration.touchSlop)
+                        if (up) vm.togglePlay()
+                    }
+                    return@pointerInput
+                }
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val pos0 = down.position - Offset(left, top)
+                    val p = projectState.value
+                    val t = vm.playhead.value
+
+                    // Eyedropper: sample the captured frame.
+                    eyeState.value?.let { bmp ->
+                        val bx = (pos0.x / vw * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+                        val by = (pos0.y / vh * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+                        val color = bmp.getPixel(bx, by) or 0xFF000000.toInt()
+                        vm.editClip { c -> c.copy(chromaKey = (c.chromaKey ?: ChromaKey()).copy(color = color)) }
+                        vm.eyedropper.value = null
+                        haptics.confirm()
+                        return@awaitEachGesture
+                    }
+
+                    val layers = visibleLayers(p, t)
+                    fun boxOf(c: Clip) = layerBox(p, c, (t - c.startUs).coerceIn(0, c.durationUs), vw, vh, measurer, density)
+                    val selId = (selState.value as? Selection.ClipSel)?.id
+                    var target = layers.firstOrNull { it.id == selId }
+                    val selBox = target?.let { boxOf(it) }
+                    val handle = selBox?.corner(1f, 1f)?.let { insetHandle(it, vw, vh, 18.dp.toPx()) }
+                    val onHandle = handle != null && (pos0 - handle).getDistance() < 28.dp.toPx()
+
+                    val tap = waitUpOrSlop(down.id, viewConfiguration.touchSlop)
+                    if (tap) {
+                        val hit = layers.asReversed().firstOrNull { c -> c.kind != ClipKind.ADJUSTMENT && boxOf(c)?.contains(pos0, 6.dp.toPx()) == true }
+                        when {
+                            hit != null && hit.id == selId && hit.kind == ClipKind.TEXT -> onEditState.value()
+                            hit != null -> vm.selectClip(hit.id)
+                            vm.panel.value == null -> vm.selectClip(null)
+                        }
+                        return@awaitEachGesture
+                    }
+                    // Dragging an unselected layer selects it.
+                    if (target == null || (!onHandle && selBox?.contains(pos0, 24.dp.toPx()) != true)) {
+                        val hit = layers.asReversed().firstOrNull { c -> c.kind != ClipKind.ADJUSTMENT && boxOf(c)?.contains(pos0, 6.dp.toPx()) == true }
+                        if (hit != null) {
+                            vm.selectClip(hit.id)
+                            target = hit
+                        } else if (target == null) {
+                            // Nothing to move: consume the gesture.
+                            while (awaitPointerEvent().changes.any { it.pressed }) Unit
+                            return@awaitEachGesture
+                        }
+                    }
+                    val c = target!!
+                    vm.pause()
+                    val lt = (t - c.startUs).coerceIn(0, c.durationUs)
+                    val x0 = c.transform.x.at(lt)
+                    val y0 = c.transform.y.at(lt)
+                    val s0 = c.transform.scale.at(lt)
+                    val r0 = c.transform.rotation.at(lt)
+                    val box0 = boxOf(c) ?: return@awaitEachGesture
+                    val center = Offset(box0.cx, box0.cy)
+                    var panStart = pos0
+                    var twoStart: Pair<Offset, Offset>? = null
+                    var base = floatArrayOf(x0, y0, s0, r0)
+                    var snapX = false
+                    var snapY = false
+                    var snapR = false
+
+                    fun apply(nx: Float, ny: Float, ns: Float, nr: Float, changedPos: Boolean, changedSR: Boolean) {
+                        vm.edit("xf-${c.id}") { pr ->
+                            TimelineEdit.updateClip(pr, c.id) { cl ->
+                                val tr = cl.transform
+                                cl.copy(transform = tr.copy(
+                                    x = if (changedPos) Keyframes.set(tr.x, lt, nx) else tr.x,
+                                    y = if (changedPos) Keyframes.set(tr.y, lt, ny) else tr.y,
+                                    scale = if (changedSR) Keyframes.set(tr.scale, lt, ns) else tr.scale,
+                                    rotation = if (changedSR) Keyframes.set(tr.rotation, lt, nr) else tr.rotation,
+                                ))
+                            }
+                        }
+                    }
+
+                    fun snapPos(x: Float, y: Float): Pair<Float, Float> {
+                        val tolX = 8.dp.toPx() / vw
+                        val tolY = 8.dp.toPx() / vh
+                        val sx = abs(x - 0.5f) < tolX
+                        val sy = abs(y - 0.5f) < tolY
+                        if ((sx && !snapX) || (sy && !snapY)) haptics.tick()
+                        snapX = sx; snapY = sy
+                        guideX = sx; guideY = sy
+                        return (if (sx) 0.5f else x) to (if (sy) 0.5f else y)
+                    }
+
+                    fun snapRot(r: Float): Float {
+                        val nearest = (r / 90f).roundToInt() * 90f
+                        val s = abs(r - nearest) < 3f
+                        if (s && !snapR) haptics.tick()
+                        snapR = s
+                        guideR = s
+                        return if (s) nearest else r
+                    }
+
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val pressed = ev.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+                        ev.changes.forEach { it.consume() }
+                        if (onHandle && pressed.size == 1) {
+                            val q = pressed[0].position - Offset(left, top)
+                            val d0 = (pos0 - center).getDistance().coerceAtLeast(1f)
+                            val d1 = (q - center).getDistance()
+                            val a0 = atan2(pos0.y - center.y, pos0.x - center.x)
+                            val a1 = atan2(q.y - center.y, q.x - center.x)
+                            val ns = (s0 * d1 / d0).coerceIn(0.05f, 20f)
+                            val nr = snapRot(r0 + Math.toDegrees((a1 - a0).toDouble()).toFloat())
+                            apply(x0, y0, ns, nr, false, true)
+                            continue
+                        }
+                        if (pressed.size >= 2) {
+                            val a = pressed[0].position - Offset(left, top)
+                            val b = pressed[1].position - Offset(left, top)
+                            val st = twoStart
+                            if (st == null) {
+                                twoStart = a to b
+                                val cur = vm.current?.clipById(c.id)
+                                if (cur != null) base = floatArrayOf(cur.transform.x.at(lt), cur.transform.y.at(lt), cur.transform.scale.at(lt), cur.transform.rotation.at(lt))
+                                continue
+                            }
+                            val (sa, sb) = st
+                            val cs = (sa + sb) / 2f
+                            val cn = (a + b) / 2f
+                            val ds = (sa - sb).getDistance().coerceAtLeast(1f)
+                            val dn = (a - b).getDistance()
+                            val angS = atan2(sb.y - sa.y, sb.x - sa.x)
+                            val angN = atan2(b.y - a.y, b.x - a.x)
+                            val (nx, ny) = snapPos(base[0] + (cn.x - cs.x) / vw, base[1] + (cn.y - cs.y) / vh)
+                            val ns = (base[2] * dn / ds).coerceIn(0.05f, 20f)
+                            val nr = snapRot(base[3] + Math.toDegrees((angN - angS).toDouble()).toFloat())
+                            apply(nx, ny, ns, nr, true, true)
+                        } else {
+                            if (twoStart != null) {
+                                // Back to one finger: continue panning from here.
+                                twoStart = null
+                                panStart = pressed[0].position - Offset(left, top)
+                                val cur = vm.current?.clipById(c.id)
+                                if (cur != null) base = floatArrayOf(cur.transform.x.at(lt), cur.transform.y.at(lt), cur.transform.scale.at(lt), cur.transform.rotation.at(lt))
+                                continue
+                            }
+                            val q = pressed[0].position - Offset(left, top)
+                            val (nx, ny) = snapPos(base[0] + (q.x - panStart.x) / vw, base[1] + (q.y - panStart.y) / vh)
+                            apply(nx, ny, base[2], base[3], true, false)
+                        }
+                    }
+                    vm.seal()
+                    guideX = false; guideY = false; guideR = false
+                }
+            },
+        ) {
+            translate(left, top) {
+                if (!vm.player.engineWorks) drawFallbackFrame(this, vm, project, playhead, vw, vh, measurer, density)
+                if (eyedropper != null) {
+                    drawRect(Color.Black.copy(alpha = 0.25f), Offset.Zero, Size(vw, vh))
+                }
+                val dash = PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 6.dp.toPx()))
+                if (guideX) drawLine(Palette.Accent, Offset(vw / 2, 0f), Offset(vw / 2, vh), 1.dp.toPx(), pathEffect = dash)
+                if (guideY) drawLine(Palette.Accent, Offset(0f, vh / 2), Offset(vw, vh / 2), 1.dp.toPx(), pathEffect = dash)
+                if (!interactive) return@translate
+                val sel = (selection as? Selection.ClipSel)?.let { project.clipById(it.id) } ?: return@translate
+                if (playhead < sel.startUs || playhead >= sel.endUs || !sel.hasPicture || sel.kind == ClipKind.ADJUSTMENT) return@translate
+                val box = layerBox(project, sel, (playhead - sel.startUs).coerceIn(0, sel.durationUs), vw, vh, measurer, density) ?: return@translate
+                drawSelectionBox(this, box, guideR, vw, vh)
+            }
+        }
+
+        if (eyedropper != null) {
+            Text(
+                "Tap the colour to remove", color = Color.White, fontSize = 13.sp,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp).background(Color(0xCC000000), RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+/** Waits for the pointer to go up (true: a tap) or move past the slop (false: a drag). */
+private suspend fun androidx.compose.ui.input.pointer.AwaitPointerEventScope.waitUpOrSlop(id: androidx.compose.ui.input.pointer.PointerId, slop: Float): Boolean {
+    var start: Offset? = null
+    while (true) {
+        val ev = awaitPointerEvent()
+        if (ev.changes.count { it.pressed } >= 2) return false
+        val ch = ev.changes.firstOrNull { it.id == id } ?: return true
+        if (start == null) start = ch.previousPosition
+        if (!ch.pressed) return true
+        if ((ch.position - start).getDistance() > slop) return false
+    }
+}
+
+/** Keeps the scale/rotate handle reachable when the layer fills the frame. */
+private fun insetHandle(h: Offset, vw: Float, vh: Float, m: Float) = Offset(h.x.coerceIn(m, vw - m), h.y.coerceIn(m, vh - m))
+
+private fun drawSelectionBox(ds: DrawScope, box: LayerBox, rotSnapped: Boolean, vw: Float, vh: Float) = with(ds) {
+    val sw = 1.5.dp.toPx()
+    rotate(box.rot, Offset(box.cx, box.cy)) {
+        drawRect(Color.White, Offset(box.cx - box.w / 2, box.cy - box.h / 2), Size(box.w, box.h), style = Stroke(sw))
+        for (sx in listOf(-1f, 1f)) for (sy in listOf(-1f, 1f)) {
+            if (sx == 1f && sy == 1f) continue
+            val c = Offset(box.cx + sx * box.w / 2, box.cy + sy * box.h / 2)
+            drawCircle(Color.White, 5.dp.toPx(), c)
+            drawCircle(Palette.Bg0, 5.dp.toPx(), c, style = Stroke(1.dp.toPx()))
+        }
+    }
+    // Scale/rotate handle.
+    val h = insetHandle(box.corner(1f, 1f), vw, vh, 18.dp.toPx())
+    drawCircle(if (rotSnapped) Palette.Accent else Color.White, 13.dp.toPx(), h)
+    val r = 6.dp.toPx()
+    drawArc(Palette.Bg0, 200f, 250f, false, Offset(h.x - r, h.y - r), Size(r * 2, r * 2), style = Stroke(1.8f.dp.toPx()))
+    drawCircle(Palette.Bg0, 1.8f.dp.toPx(), Offset(h.x + r * cos(Math.toRadians(200.0)).toFloat(), h.y + r * sin(Math.toRadians(200.0)).toFloat()))
+}
+
+/**
+ * While the engine can't render, a rough stand-in: thumbnails of the visible layers placed by their transforms,
+ * text, and the caption. Keeps the editor usable for layout work.
+ */
+private fun drawFallbackFrame(ds: DrawScope, vm: EditorViewModel, p: Project, t: Long, vw: Float, vh: Float, measurer: TextMeasurer, density: Density) = with(ds) {
+    vm.thumbs.version.intValue
+    for (c in visibleLayers(p, t)) {
+        val lt = (t - c.startUs).coerceIn(0, c.durationUs)
+        val box = layerBox(p, c, lt, vw, vh, measurer, density) ?: continue
+        val alpha = c.transform.opacity.at(lt).coerceIn(0f, 1f)
+        rotate(box.rot, Offset(box.cx, box.cy)) {
+            val tl = Offset(box.cx - box.w / 2, box.cy - box.h / 2)
+            when (c.kind) {
+                ClipKind.TEXT -> {
+                    val s = c.text ?: return@rotate
+                    val lay = measurer.measure(s.text.ifEmpty { " " }, textStyleFor(c, vh, density), constraints = Constraints(maxWidth = max(1, (vw * 0.9f).toInt())))
+                    if (s.background) drawRoundRect(Color(s.backgroundColor), tl, Size(box.w, box.h), androidx.compose.ui.geometry.CornerRadius(8f))
+                    val o = Offset(box.cx - lay.size.width * c.transform.scale.at(lt) / 2, box.cy - lay.size.height * c.transform.scale.at(lt) / 2)
+                    withTransform({ translate(o.x, o.y); scale(c.transform.scale.at(lt), c.transform.scale.at(lt), Offset.Zero) }) {
+                        if (s.shadow) drawText(lay, color = Color(s.shadowColor), topLeft = Offset(3f, 3f), alpha = alpha)
+                        drawText(lay, topLeft = Offset.Zero, alpha = alpha)
+                    }
+                }
+                ClipKind.COLOR -> drawRect(Color(c.color), tl, Size(box.w, box.h), alpha = alpha)
+                ClipKind.ADJUSTMENT -> Unit
+                else -> {
+                    val m = p.mediaById(c.mediaId) ?: return@rotate
+                    if (m.kind == MediaKind.AUDIO) return@rotate
+                    val src = if (m.kind == MediaKind.IMAGE) 0 else Speed.sourceTimeUs(c, lt)
+                    val img = vm.thumbs.get(m, src, 250_000) ?: return@rotate
+                    drawImage(img, IntOffset.Zero, IntSize(img.width, img.height), IntOffset(tl.x.roundToInt(), tl.y.roundToInt()), IntSize(max(1, box.w.roundToInt()), max(1, box.h.roundToInt())), alpha = alpha)
+                }
+            }
+        }
+    }
+    // Caption.
+    if (p.captionsVisible) {
+        val cap = Captions.at(p.captions, t)
+        if (cap != null) {
+            val st = p.captionStyle
+            val px = st.size * vh
+            val text = if (st.uppercase) cap.text.uppercase() else cap.text
+            val lay = measurer.measure(text, TextStyle(fontSize = with(density) { px.toSp() }, color = Color(st.textColor), fontWeight = FontWeight.SemiBold, textAlign = UiTextAlign.Center),
+                constraints = Constraints(maxWidth = max(1, (vw * 0.85f).toInt())))
+            val y = when (st.position) {
+                com.videotbd.core.CaptionPosition.TOP -> vh * 0.08f
+                com.videotbd.core.CaptionPosition.MIDDLE -> vh / 2 - lay.size.height / 2
+                com.videotbd.core.CaptionPosition.BOTTOM -> vh * 0.9f - lay.size.height
+            }
+            val x = vw / 2 - lay.size.width / 2
+            if (st.boxOpacity > 0) drawRoundRect(Color.Black.copy(alpha = st.boxOpacity), Offset(x - px * 0.3f, y - px * 0.15f), Size(lay.size.width + px * 0.6f, lay.size.height + px * 0.3f), androidx.compose.ui.geometry.CornerRadius(px * 0.2f))
+            drawText(lay, topLeft = Offset(x, y))
+        }
+    }
+}

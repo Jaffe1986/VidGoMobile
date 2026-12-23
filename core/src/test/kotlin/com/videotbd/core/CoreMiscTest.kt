@@ -1,0 +1,125 @@
+package com.videotbd.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CoreMiscTest {
+    private val sec = 1_000_000L
+
+    @Test
+    fun keyframeEases() {
+        val v = AnimFloat(0f, listOf(Key(0, 0f), Key(100, 10f)))
+        assertEquals(5f, v.at(50), 1e-5f)
+        assertEquals(0f, v.at(-5), 0f)
+        assertEquals(10f, v.at(500), 0f)
+        val hold = AnimFloat(0f, listOf(Key(0, 0f, Ease.HOLD), Key(100, 10f)))
+        assertEquals(0f, hold.at(99), 0f)
+        val out = AnimFloat(0f, listOf(Key(0, 0f, Ease.EASE_OUT), Key(100, 10f)))
+        assertEquals(1.25f, out.at(50), 1e-4f) // t^3
+        val inOut = AnimFloat(0f, listOf(Key(0, 0f, Ease.EASE_IN_OUT), Key(100, 10f)))
+        assertEquals(5f, inOut.at(50), 1e-4f)
+        // Smooth through three points passes through the middle one.
+        val smooth = AnimFloat(0f, listOf(Key(0, 0f, Ease.SMOOTH), Key(100, 10f, Ease.SMOOTH), Key(200, 0f)))
+        assertEquals(10f, smooth.at(100), 1e-4f)
+    }
+
+    @Test
+    fun setAndRemoveKeys() {
+        var v = AnimFloat(3f)
+        v = Keyframes.setKey(v, 0, 1f)
+        v = Keyframes.setKey(v, 100, 2f)
+        assertEquals(2, v.keys.size)
+        v = Keyframes.set(v, 100, 4f)
+        assertEquals(4f, v.at(100), 0f)
+        v = Keyframes.removeKey(Keyframes.removeKey(v, 0), 100)
+        assertFalse(v.animated)
+    }
+
+    @Test
+    fun speedCurveIntegrates() {
+        val clip = Clip(kind = ClipKind.VIDEO, durationUs = 10 * sec, speedCurve = listOf(SpeedPoint(0f, 2f), SpeedPoint(1f, 2f)))
+        assertEquals(20.0 * sec, Speed.sourceSpanUs(clip).toDouble(), 1000.0)
+        assertEquals(10.0 * sec, Speed.sourceTimeUs(clip, 5 * sec).toDouble(), 1000.0)
+        // A ramp from 1x to 3x averages 2x.
+        val ramp = clip.copy(speedCurve = listOf(SpeedPoint(0f, 1f), SpeedPoint(1f, 3f)))
+        assertEquals(2.0, Speed.curveMean(ramp.speedCurve), 1e-3)
+        // Monotonic source time.
+        val times = (0..100).map { Speed.sourceTimeUs(ramp, it * sec / 10) }
+        assertTrue(times.zipWithNext().all { (a, b) -> b >= a })
+        assertEquals(Speed.sourceSpanUs(ramp).toDouble(), times.last().toDouble(), 50_000.0)
+    }
+
+    @Test
+    fun setSpeedCurveKeepsSourceSpan() {
+        val m = MediaItem(id = "m", uri = "x", kind = MediaKind.VIDEO, durationUs = 10 * sec)
+        var p = TimelineEdit.addToMain(Project(), listOf(m))
+        val id = p.main.clips[0].id
+        p = TimelineEdit.setSpeedCurve(p, id, Speed.presets.getValue("montage"))
+        val c = p.clipById(id)!!
+        assertEquals(10.0 * sec, Speed.sourceSpanUs(c).toDouble(), 20_000.0)
+    }
+
+    @Test
+    fun historyUndoRedoAndMerge() {
+        val h = History(0)
+        h.push(1)
+        h.push(2, "drag")
+        h.push(3, "drag")
+        h.push(4, "drag")
+        assertEquals(4, h.present)
+        assertEquals(1, h.undo()) // the drag was one step
+        assertEquals(0, h.undo())
+        assertFalse(h.canUndo)
+        assertEquals(1, h.redo())
+        h.push(9)
+        assertFalse(h.canRedo)
+    }
+
+    @Test
+    fun projectJsonRoundTrip() {
+        val m = MediaItem(id = "m", uri = "content://x/1", kind = MediaKind.VIDEO, durationUs = 5 * sec)
+        var p = TimelineEdit.addToMain(Project(name = "Trip"), listOf(m))
+        p = TimelineEdit.addText(p, sec).first
+        p = p.copy(captions = listOf(Caption(startUs = 0, endUs = sec, text = "Hi", words = listOf(Word("Hi", 0, sec)))))
+        val text = ProjectJson.encode(p)
+        assertTrue(text.contains("\"format\": \"videotbd-mobile-project\""))
+        assertFalse(text.contains("\"flipH\"")) // defaults left out
+        assertEquals(p, ProjectJson.decode(text))
+        try {
+            ProjectJson.decode(text.replace("\"version\": 1", "\"version\": 99"))
+            throw AssertionError("expected refusal")
+        } catch (_: ProjectJson.FormatException) {
+        }
+    }
+
+    @Test
+    fun fillersAndSilences() {
+        val words = listOf(
+            Word("So,", 0, 300_000), Word("um", 600_000, 800_000), Word("I", 1_000_000, 1_100_000),
+            Word("like", 1_100_000, 1_300_000), Word("it.", 1_300_000, 1_500_000),
+            Word("Like,", 4_000_000, 4_200_000), Word("really.", 4_200_000, 4_700_000),
+        )
+        val fillers = Transcript.fillerRanges(words)
+        // "um" goes; "like" in "I like it" stays; "Like," set off by a pause goes.
+        assertEquals(listOf(600_000L..800_000L, 4_000_000L..4_200_000L), fillers)
+        val silences = Transcript.silenceRanges(words, 6_000_000)
+        assertEquals(listOf(1_650_000L..3_850_000L, 4_850_000L..6_000_000L), silences)
+    }
+
+    @Test
+    fun duckingWritesKeys() {
+        val clip = Clip(kind = ClipKind.AUDIO, startUs = 0, durationUs = 20 * sec)
+        val v = Ducking.duck(clip, listOf(5 * sec..8 * sec))
+        assertEquals(0f, v.at(0), 0f)
+        assertEquals(-12f, v.at(6 * sec), 1e-4f)
+        assertEquals(0f, v.at(10 * sec), 0f)
+    }
+
+    @Test
+    fun snapsToNearest() {
+        assertEquals(100L, Snap.snap(95, listOf(0, 100, 300), 10))
+        assertEquals(null, Snap.snap(150, listOf(0, 100, 300), 10))
+    }
+}
