@@ -65,7 +65,8 @@ std::string trim(const std::string &s) {
 } // namespace
 
 TranscribeResult transcribe(const std::vector<float> &audio, const std::string &modelPath, const std::string &language,
-                            int maxCharacters, int threads, const std::function<bool(double)> &progress) {
+                            int maxCharacters, int threads, const std::function<bool(double)> &progress,
+                            const std::string &initialPrompt) {
     TranscribeResult result;
     if (FILE *f = std::fopen(modelPath.c_str(), "rb")) std::fclose(f);
     else { result.error = "The speech model is missing."; return result; }
@@ -93,6 +94,7 @@ TranscribeResult transcribe(const std::vector<float> &audio, const std::string &
     params.print_special = false;
     params.translate = false;
     params.language = language.empty() ? "auto" : language.c_str();
+    if (!initialPrompt.empty()) params.initial_prompt = initialPrompt.c_str();
     params.detect_language = false;
     params.token_timestamps = true;
     params.max_len = std::max(0, maxCharacters);

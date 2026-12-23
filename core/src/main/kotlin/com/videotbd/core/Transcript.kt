@@ -10,7 +10,8 @@ import kotlin.math.min
 object Transcript {
     /** Filler words per language (lower case, punctuation stripped). Multi-word fillers are matched in order. */
     val fillers: Map<String, List<String>> = mapOf(
-        "en" to listOf("um", "uh", "uhm", "umm", "er", "erm", "ah", "hmm", "mm", "like", "you know", "i mean", "sort of", "kind of"),
+        "en" to listOf("um", "uh", "uhm", "umm", "uhh", "uhhh", "ummm", "er", "erm", "ah", "ahh", "hmm", "hm", "mm", "mmm", "mhm",
+            "like", "you know", "i mean", "sort of", "kind of"),
         "fr" to listOf("euh", "heu", "bah", "ben", "genre", "tu vois", "en fait"),
         "es" to listOf("eh", "este", "o sea", "pues", "bueno"),
         "de" to listOf("äh", "ähm", "öhm", "halt", "sozusagen"),
@@ -77,6 +78,20 @@ object Transcript {
         }
         if (endUs - prevEnd >= minGapUs) out.add(prevEnd + paddingUs..endUs)
         return out
+    }
+
+    /**
+     * Speech as blocks for [silenceRanges]: where voice activity found speech, plus the start of every transcribed
+     * word (an estimated spoken length, never past the next word), so a quiet word is never cut. Word timings
+     * alone can't find pauses: their ends are stretched to the next word for highlighting.
+     */
+    fun speechBlocks(speech: List<LongRange>, words: List<Word>): List<Word> {
+        val cores = words.mapIndexed { i, w ->
+            val est = (w.text.length * 65_000L).coerceIn(150_000L, 600_000L)
+            val next = words.getOrNull(i + 1)?.startUs ?: Long.MAX_VALUE
+            w.startUs..minOf(w.startUs + est, maxOf(w.startUs + 1, next))
+        }
+        return TimelineEdit.mergeRanges(speech + cores).map { Word("", it.first, it.last) }
     }
 
     /** Ranges for the chosen words (by index), joining neighbours into one range. */

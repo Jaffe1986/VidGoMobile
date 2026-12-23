@@ -32,7 +32,10 @@ struct TranscribeResult {
 };
 
 /// @p audio: 16 kHz mono float. @p language: "auto" or a code. @p progress gets 0..1 and returns false to stop.
+/// @p initialPrompt: text whisper continues from. A verbatim-style prompt ("Um, uh, so...") makes it keep filler
+/// words, which it otherwise leaves out.
 TranscribeResult transcribe(const std::vector<float> &audio, const std::string &modelPath, const std::string &language,
-                            int maxCharacters, int threads, const std::function<bool(double)> &progress);
+                            int maxCharacters, int threads, const std::function<bool(double)> &progress,
+                            const std::string &initialPrompt = std::string());
 
 } // namespace vtbd

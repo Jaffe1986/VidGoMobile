@@ -203,6 +203,7 @@ private data class AiItem(val icon: ImageVector, val title: String, val sub: Str
 fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
     var silence by remember { mutableStateOf(false) }
     var fillers by remember { mutableStateOf<List<LongRange>?>(null) }
+    var speechBlocks by remember { mutableStateOf<List<com.videotbd.core.Word>?>(null) }
     var normalize by remember { mutableStateOf(false) }
     val sel = vm.selectedClip
     val visualSel = sel?.takeIf { it.kind == ClipKind.VIDEO || it.kind == ClipKind.IMAGE }
@@ -211,10 +212,8 @@ fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
 
     val items = listOf(
         AiItem(Icons.Default.ClosedCaption, "Auto captions", "Speech to captions, on the phone") { vm.openPanel(Panel.Captions) },
-        AiItem(Icons.Default.SpaceBar, "Remove silences", if (words.isEmpty()) "Finds pauses in the speech" else "Uses the captions' timing") {
-            if (words.isNotEmpty()) silence = true else silencesFromSpeech(vm)
-        },
-        AiItem(Icons.Default.ContentCut, "Remove fillers", "Um, uh, like…", enabled = words.isNotEmpty()) { fillers = Transcript.fillerRanges(words) },
+        AiItem(Icons.Default.SpaceBar, "Remove silences", "Finds pauses in the speech") { findSpeech(vm) { speechBlocks = it } },
+        AiItem(Icons.Default.ContentCut, "Remove fillers", "Um, uh, like… (listens again, word for word)") { findFillers(vm) { fillers = it } },
         AiItem(Icons.Default.CleaningServices, "Clean all audio", "Noise reduction on every clip with sound") {
             vm.edit { pr ->
                 pr.copy(tracks = pr.tracks.map { t -> t.copy(clips = t.clips.map { c -> if (c.hasSound) c.copy(audio = c.audio.copy(denoise = (c.audio.denoise ?: Denoise()).copy(enabled = true))) else c }) })
@@ -241,6 +240,7 @@ fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
         }
     }
     if (silence) SilenceDialog(vm, p, words) { silence = false }
+    speechBlocks?.let { blocks -> SilenceDialog(vm, p, blocks) { speechBlocks = null } }
     fillers?.let { ranges ->
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { fillers = null },
@@ -314,7 +314,40 @@ private fun autoDuck(vm: EditorViewModel) {
     }
 }
 
+/** Language for the filler pass: the phone's, if VidGO knows its fillers, else English. */
+private fun fillerLanguage(): String = java.util.Locale.getDefault().language.takeIf { it in Transcript.fillers } ?: "en"
+
+/**
+ * Finds filler words with a verbatim speech pass (whisper leaves fillers out of normal captions), downloading
+ * the speech model first if needed, and hands the ranges to [onFound].
+ */
+internal fun findFillers(vm: EditorViewModel, onFound: (List<LongRange>) -> Unit) {
+    val p0 = vm.current ?: return
+    val lang = fillerLanguage()
+    Jobs.run(vm, "Finding filler words", "fillers", { ctx, pr ->
+        val model = com.videotbd.ai.SpeechModels.forLanguage(com.videotbd.ai.SpeechModels.defaultSize(ctx), lang)
+        if (!com.videotbd.ai.SpeechModels.isDownloaded(ctx, model)) com.videotbd.ai.SpeechModels.download(ctx, model) { pr.report(it * 0.3f); true }
+        com.videotbd.ai.Transcriber(ctx).findFillers(p0, lang, model) { pr.report(0.3f + it * 0.7f); true }
+    }) { r ->
+        @Suppress("UNCHECKED_CAST")
+        onFound(r as? List<LongRange> ?: return@run)
+    }
+}
+
+/** Finds speech (voice activity plus the transcribed words) for silence removal, as blocks for SilenceDialog. */
+internal fun findSpeech(vm: EditorViewModel, onFound: (List<com.videotbd.core.Word>) -> Unit) {
+    val p0 = vm.current ?: return
+    val words = Transcript.words(p0)
+    Jobs.run(vm, "Finding pauses", "speech", { ctx, pr -> com.videotbd.ai.SpeechDetect.speechRanges(ctx, p0) { pr.report(it); true } }) { r ->
+        @Suppress("UNCHECKED_CAST")
+        val speech = r as? List<LongRange> ?: return@run
+        if (speech.isEmpty() && words.isEmpty()) { Errors.toast("No speech found"); return@run }
+        onFound(Transcript.speechBlocks(speech, words))
+    }
+}
+
 /** Silence removal without captions: the gaps between detected speech. */
+@Suppress("unused")
 private fun silencesFromSpeech(vm: EditorViewModel) {
     val p0 = vm.current ?: return
     Jobs.run(vm, "Finding speech", "speech", { ctx, pr -> com.videotbd.ai.SpeechDetect.speechRanges(ctx, p0) { pr.report(it) } }) { r ->

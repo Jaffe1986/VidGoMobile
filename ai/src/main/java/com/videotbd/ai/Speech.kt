@@ -169,7 +169,7 @@ internal object Transcription {
 
     fun transcribe(
         context: Context, project: Project, fromUs: Long, toUs: Long, language: String, model: SpeechModels.Model,
-        job: Job?, onProgress: (Float) -> Boolean, onLanguage: (String) -> Unit,
+        job: Job?, onProgress: (Float) -> Boolean, onLanguage: (String) -> Unit, prompt: String? = null,
     ): List<Caption> {
         require(toUs > fromUs) { "Empty range" }
         val modelFile = SpeechModels.file(context, model)
@@ -245,14 +245,14 @@ internal object Transcription {
                         buf.flip()
                         buf.asFloatBuffer().get(audio, 0, min(audio.size, buf.remaining() / 4))
                         val chunkBar = whisperBar.sub(barFrom, barTo)
-                        val out = NativeAudio.whisperTranscribe(audio, modelFile.path, lang, 64, 0) { f ->
+                        val out = NativeAudio.whisperTranscribe(audio, modelFile.path, lang, 64, 0, NativeAudio.ProgressListener { f ->
                             try {
                                 chunkBar.report(f.toFloat())
                                 true
                             } catch (_: CancellationException) {
                                 false
                             }
-                        }
+                        }, prompt)
                         val r = parse(out)
                         if (r.cancelled) throw CancellationException("Cancelled")
                         if (!r.ok) throw IOException("Speech recognition failed: ${r.error}")

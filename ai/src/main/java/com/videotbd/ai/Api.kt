@@ -133,10 +133,36 @@ class Transcriber(private val context: Context) {
      * mix (Clean audio applied where enabled) is resampled to 16 kHz mono and recognised by whisper.
      * English-only models always recognise English. Throws an IOException when the model is not downloaded.
      */
-    suspend fun transcribe(project: Project, fromUs: Long, toUs: Long, language: String, model: SpeechModels.Model, onProgress: (Float) -> Boolean): List<Caption> {
+    suspend fun transcribe(
+        project: Project, fromUs: Long, toUs: Long, language: String, model: SpeechModels.Model,
+        verbatim: Boolean = false, onProgress: (Float) -> Boolean,
+    ): List<Caption> {
         val job = currentCoroutineContext()[Job]
+        val prompt = if (verbatim) verbatimPrompt(language) else null
         return withContext(Dispatchers.Default) {
-            Transcription.transcribe(context, project, fromUs, toUs, language, model, job, onProgress) { detectedLanguage = it }
+            Transcription.transcribe(context, project, fromUs, toUs, language, model, job, onProgress, { detectedLanguage = it }, prompt)
+        }
+    }
+
+    /**
+     * Filler words ("um", "uh", "like", ...) in the whole timeline, as ripple-deletable time ranges. Whisper leaves
+     * fillers out of normal transcripts, so this runs its own verbatim pass (a prompt written with fillers makes
+     * whisper keep them) and doesn't depend on the captions.
+     */
+    suspend fun findFillers(project: Project, language: String, model: SpeechModels.Model, onProgress: (Float) -> Boolean): List<LongRange> {
+        val caps = transcribe(project, 0, project.durationUs, language, model, verbatim = true, onProgress = onProgress)
+        val words = caps.flatMap { c -> c.words.ifEmpty { com.videotbd.core.Captions.spreadWords(c.text.split(Regex("\\s+")).filter { it.isNotBlank() }, c.startUs, c.endUs) } }
+        val lang = (if (language == "auto") detectedLanguage else language).take(2).ifEmpty { "en" }
+        return com.videotbd.core.Transcript.fillerRanges(words, if (lang in com.videotbd.core.Transcript.fillers) lang else "en")
+    }
+
+    companion object {
+        /** Prompts in a verbatim style, with fillers in them, so whisper writes the fillers it hears. */
+        fun verbatimPrompt(language: String): String = when (language.take(2)) {
+            "fr" -> "Euh, alors, bah... euh, ben, genre, tu vois, hum."
+            "es" -> "Eh, este, o sea... pues, eh, bueno, mmm."
+            "de" -> "Äh, ähm, also... halt, äh, sozusagen, hm."
+            else -> "Um, so, uh, I was like, you know, thinking... Hmm, er, okay. Uh, um, yeah."
         }
     }
 }

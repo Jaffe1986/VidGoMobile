@@ -392,8 +392,7 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
     var anchor by remember { mutableIntStateOf(-1) }
     var lastTapped by remember(p.captions) { mutableIntStateOf(-1) }
     var confirm by remember { mutableStateOf<Pair<String, List<LongRange>>?>(null) }
-    var silenceDialog by remember { mutableStateOf(false) }
-    var fillerLang by remember { mutableStateOf("en") }
+    var silenceBlocks by remember { mutableStateOf<List<com.videotbd.core.Word>?>(null) }
 
     fun wordAt(root: Offset): Int? = bounds.entries.firstOrNull { it.value.inflate(4f).contains(root) }?.key
 
@@ -463,8 +462,8 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
                 vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }
                 selected = emptySet()
             })
-            GhostButton("Fillers", onClick = { confirm = "fillers" to Transcript.fillerRanges(words, fillerLang) })
-            GhostButton("Silences", onClick = { silenceDialog = true })
+            GhostButton("Fillers", onClick = { findFillers(vm) { confirm = "fillers" to it } })
+            GhostButton("Silences", onClick = { findSpeech(vm) { silenceBlocks = it } })
         }
     }
 
@@ -475,7 +474,6 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
             title = { Text("Remove $what?") },
             text = {
                 Column {
-                    if (what == "fillers") PillRow { for (l in Transcript.fillers.keys) Pill(l.uppercase(), l == fillerLang, { fillerLang = l; confirm = "fillers" to Transcript.fillerRanges(words, l) }) }
                     Text(if (ranges.isEmpty()) "None found." else "${ranges.size} found · saves ${formatSeconds(saved)}")
                 }
             },
@@ -486,7 +484,7 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
             containerColor = Palette.Surface1,
         )
     }
-    if (silenceDialog) SilenceDialog(vm, p, words) { silenceDialog = false }
+    silenceBlocks?.let { blocks -> SilenceDialog(vm, p, blocks) { silenceBlocks = null } }
 }
 
 @Composable

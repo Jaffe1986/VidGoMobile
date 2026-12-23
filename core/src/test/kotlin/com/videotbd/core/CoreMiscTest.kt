@@ -122,4 +122,18 @@ class CoreMiscTest {
         assertEquals(100L, Snap.snap(95, listOf(0, 100, 300), 10))
         assertEquals(null, Snap.snap(150, listOf(0, 100, 300), 10))
     }
+
+    @Test
+    fun silencesFromSpeechAndWords() {
+        // The user's test video: "this video..." then a 4 s pause, words stretched across it for highlighting.
+        val words = listOf(Word("this", 1_700_000, 2_140_000), Word("video...", 2_140_000, 6_280_000), Word("solely", 6_280_000, 6_700_000))
+        val speech = listOf(1_600_000L..2_700_000L, 6_200_000L..7_000_000L)
+        val blocks = Transcript.speechBlocks(speech, words)
+        val silences = Transcript.silenceRanges(blocks, 8_000_000)
+        // The pause 2.7..6.2 s (padded) is found although the word "video..." was stretched over it.
+        assertTrue(silences.any { it.first <= 2_900_000 && it.last >= 6_000_000 })
+        // A quiet word with no voice activity is still protected.
+        val quiet = Transcript.speechBlocks(listOf(0L..1_000_000L), listOf(Word("um", 3_000_000, 3_000_000)))
+        assertTrue(quiet.any { 3_000_000 in it.startUs..it.endUs })
+    }
 }

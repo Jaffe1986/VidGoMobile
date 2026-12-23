@@ -35,5 +35,9 @@ object NativeAudio {
 
     external fun detectBeats(mono: FloatArray, frames: Int, rate: Int): DoubleArray
 
-    external fun whisperTranscribe(audio16k: FloatArray, modelPath: String, language: String, maxChars: Int, threads: Int, listener: ProgressListener?): String
+    /** [prompt]: text whisper continues from; a verbatim-style prompt makes it keep filler words ("um", "uh"). */
+    external fun whisperTranscribe(audio16k: FloatArray, modelPath: String, language: String, maxChars: Int, threads: Int, listener: ProgressListener?, prompt: String?): String
+
+    fun whisperTranscribe(audio16k: FloatArray, modelPath: String, language: String, maxChars: Int, threads: Int, listener: ProgressListener?): String =
+        whisperTranscribe(audio16k, modelPath, language, maxChars, threads, listener, null)
 }

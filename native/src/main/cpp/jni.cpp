@@ -203,7 +203,8 @@ JNIEXPORT jdoubleArray JNICALL Java_com_videotbd_nativelib_NativeAudio_detectBea
 
 /// Returns JSON: {"ok":true,"language":"en","segments":[{"start":0.0,"end":1.2,"text":"..","words":[{"text":"..","start":..,"end":..,"p":..}]}]}
 JNIEXPORT jstring JNICALL Java_com_videotbd_nativelib_NativeAudio_whisperTranscribe(JNIEnv *env, jobject, jfloatArray audio, jstring model,
-                                                                                  jstring language, jint maxChars, jint threads, jobject listener) {
+                                                                                  jstring language, jint maxChars, jint threads, jobject listener,
+                                                                                  jstring prompt) {
     const jsize n = env->GetArrayLength(audio);
     std::vector<float> samples(static_cast<size_t>(n));
     env->GetFloatArrayRegion(audio, 0, n, samples.data());
@@ -215,7 +216,7 @@ JNIEXPORT jstring JNICALL Java_com_videotbd_nativelib_NativeAudio_whisperTranscr
         if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
         return keep;
     };
-    const TranscribeResult r = transcribe(samples, str(env, model), str(env, language), maxChars, threads, progress);
+    const TranscribeResult r = transcribe(samples, str(env, model), str(env, language), maxChars, threads, progress, str(env, prompt));
     std::string out = "{\"ok\":";
     out += r.ok ? "true" : "false";
     out += ",\"cancelled\":";
