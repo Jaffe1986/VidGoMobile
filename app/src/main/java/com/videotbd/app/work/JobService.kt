@@ -22,6 +22,7 @@ import com.videotbd.engine.Thermal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -107,7 +108,9 @@ class JobService : LifecycleService() {
             // Clean up on the main thread BEFORE publishing the result: an observer may start the next job
             // (model download, then transcription) as soon as it sees this one finish, and a late stopSelf()
             // would destroy the service and cancel that job.
-            withContext(Dispatchers.Main) {
+            // NonCancellable: after Cancel this coroutine is cancelled, and a plain withContext would throw at
+            // once, skipping the clean-up and leaving the job "running" forever (no other job could start).
+            withContext(NonCancellable + Dispatchers.Main) {
                 finishNotification(p, final)
                 if (current === p) {
                     job = null

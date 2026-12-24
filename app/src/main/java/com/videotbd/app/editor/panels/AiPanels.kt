@@ -326,8 +326,8 @@ internal fun findFillers(vm: EditorViewModel, onFound: (List<LongRange>) -> Unit
     val lang = fillerLanguage()
     Jobs.run(vm, "Finding filler words", "fillers", { ctx, pr ->
         val model = com.videotbd.ai.SpeechModels.forLanguage(com.videotbd.ai.SpeechModels.defaultSize(ctx), lang)
-        if (!com.videotbd.ai.SpeechModels.isDownloaded(ctx, model)) com.videotbd.ai.SpeechModels.download(ctx, model) { pr.report(it * 0.3f); true }
-        com.videotbd.ai.Transcriber(ctx).findFillers(p0, lang, model) { pr.report(0.3f + it * 0.7f); true }
+        if (!com.videotbd.ai.SpeechModels.isDownloaded(ctx, model)) com.videotbd.ai.SpeechModels.download(ctx, model) { pr.report(it * 0.3f) }
+        com.videotbd.ai.Transcriber(ctx).findFillers(p0, lang, model) { pr.report(0.3f + it * 0.7f) }
     }) { r ->
         @Suppress("UNCHECKED_CAST")
         onFound(r as? List<LongRange> ?: return@run)
@@ -338,7 +338,7 @@ internal fun findFillers(vm: EditorViewModel, onFound: (List<LongRange>) -> Unit
 internal fun findSpeech(vm: EditorViewModel, onFound: (List<com.videotbd.core.Word>) -> Unit) {
     val p0 = vm.current ?: return
     val words = Transcript.words(p0)
-    Jobs.run(vm, "Finding pauses", "speech", { ctx, pr -> com.videotbd.ai.SpeechDetect.speechRanges(ctx, p0) { pr.report(it); true } }) { r ->
+    Jobs.run(vm, "Finding pauses", "speech", { ctx, pr -> com.videotbd.ai.SpeechDetect.speechRanges(ctx, p0) { pr.report(it) } }) { r ->
         @Suppress("UNCHECKED_CAST")
         val speech = r as? List<LongRange> ?: return@run
         if (speech.isEmpty() && words.isEmpty()) { Errors.toast("No speech found"); return@run }
