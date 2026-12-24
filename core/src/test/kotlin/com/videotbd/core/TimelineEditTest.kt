@@ -192,4 +192,64 @@ class TimelineEditTest {
         assertEquals(0.5f, b.transform.opacity.at(0), 1e-4f)
         assertEquals(1f, b.transform.opacity.at(5 * sec), 1e-4f)
     }
+
+    @Test
+    fun rippleCutsAnExtractedAudioClipInStepWithTheVideo() {
+        // The user's case: video on the main track, its sound extracted to an audio lane, then silences removed.
+        var p = TimelineEdit.addToMain(Project(), listOf(v1))
+        val vid = p.main.clips[0].id
+        val (p2, aid) = TimelineEdit.detachAudio(p, vid)
+        p = TimelineEdit.rippleDeleteRanges(p2, listOf(2 * sec..3 * sec, 6 * sec..7 * sec))
+        val audio = p.tracks.first { it.kind == TrackKind.AUDIO }.clips
+        val video = p.main.clips
+        // Same pieces, same source positions, same timeline positions.
+        assertEquals(video.map { it.startUs }, audio.map { it.startUs })
+        assertEquals(video.map { it.sourceInUs }, audio.map { it.sourceInUs })
+        assertEquals(video.map { it.durationUs }, audio.map { it.durationUs })
+        assertEquals(listOf(0L, 3 * sec, 7 * sec), audio.map { it.sourceInUs })
+        assertEquals(8 * sec, p.durationUs)
+        assertTrue(aid != null)
+    }
+
+    @Test
+    fun photosAndStickersGetTheirOwnLane() {
+        var p = TimelineEdit.addToMain(Project(), listOf(v1))
+        p = TimelineEdit.addOverlayMedia(p, img, 0).first
+        p = TimelineEdit.addOverlayMedia(p, v2, 0).first
+        assertEquals(1, p.tracks.count { it.kind == TrackKind.IMAGE })
+        assertEquals(1, p.tracks.count { it.kind == TrackKind.OVERLAY })
+        assertEquals(ClipKind.IMAGE, p.tracks.first { it.kind == TrackKind.IMAGE }.clips[0].kind)
+        // An old project with a photo on an overlay lane is migrated on load, keeping the stacking order.
+        val old = p.copy(tracks = listOf(p.main, Track(kind = TrackKind.OVERLAY, clips = listOf(
+            Clip(kind = ClipKind.VIDEO, mediaId = "v2", startUs = 0, durationUs = sec),
+            Clip(kind = ClipKind.IMAGE, mediaId = "i1", startUs = 2 * sec, durationUs = sec)))))
+        val loaded = ProjectJson.decode(ProjectJson.encode(old))
+        assertEquals(listOf(TrackKind.MAIN, TrackKind.OVERLAY, TrackKind.IMAGE), loaded.tracks.map { it.kind })
+    }
+
+    @Test
+    fun severalClipsMoveSplitDuplicateAndEditTogether() {
+        var p = TimelineEdit.addToMain(Project(), listOf(v1))
+        val (p1, t1) = TimelineEdit.addText(p, 1 * sec)
+        val (p2, a1) = TimelineEdit.addOverlayMedia(p1, MediaItem(id = "a", uri = "x", kind = MediaKind.AUDIO, durationUs = 5 * sec), 2 * sec)
+        p = p2
+        // Move both 3 s later, keeping their 1 s spacing.
+        p = TimelineEdit.shiftClips(p, setOf(t1, a1), 3 * sec)
+        assertEquals(4 * sec, p.clipById(t1)!!.startUs)
+        assertEquals(5 * sec, p.clipById(a1)!!.startUs)
+        // Moving earlier stops the whole group at 0 (the earliest clip lands on 0).
+        p = TimelineEdit.shiftClips(p, setOf(t1, a1), -10 * sec)
+        assertEquals(0L, p.clipById(t1)!!.startUs)
+        assertEquals(1 * sec, p.clipById(a1)!!.startUs)
+        // Edit both at once.
+        p = TimelineEdit.updateClips(p, setOf(t1, a1)) { it.copy(audio = it.audio.copy(muted = true)) }
+        assertTrue(p.clipById(t1)!!.audio.muted && p.clipById(a1)!!.audio.muted)
+        // Split everything selected under 2 s, then duplicate.
+        val before = p.tracks.sumOf { it.clips.size }
+        p = TimelineEdit.splitClips(p, setOf(t1, a1, p.main.clips[0].id), 2 * sec)
+        assertEquals(before + 3, p.tracks.sumOf { it.clips.size })
+        val (p3, copies) = TimelineEdit.duplicateClips(p, setOf(t1))
+        assertEquals(1, copies.size)
+        assertTrue(p3.clipById(copies.first()) != null)
+    }
 }

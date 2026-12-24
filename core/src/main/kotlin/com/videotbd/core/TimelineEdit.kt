@@ -135,8 +135,79 @@ object TimelineEdit {
         val clip = clipForMedia(m, atUs).let {
             if (m.kind == MediaKind.AUDIO) it else it.copy(transform = Transform(scale = anim(0.5f)))
         }
-        val kind = if (m.kind == MediaKind.AUDIO) TrackKind.AUDIO else TrackKind.OVERLAY
-        return placeOverlay(p, clip, kind, m).first to clip.id
+        return placeOverlay(p, clip, laneKindFor(clip), m).first to clip.id
+    }
+
+    /** The lane a layer clip belongs on: photos and stickers on IMAGE, video and effect layers on OVERLAY. */
+    fun laneKindFor(c: Clip): TrackKind = when (c.kind) {
+        ClipKind.AUDIO -> TrackKind.AUDIO
+        ClipKind.TEXT -> TrackKind.TEXT
+        ClipKind.IMAGE, ClipKind.STICKER -> TrackKind.IMAGE
+        else -> TrackKind.OVERLAY
+    }
+
+    /**
+     * Brings an older project up to date: photo and sticker layers that shared OVERLAY lanes with video move to
+     * IMAGE lanes, placed right above the lane they came from so the stacking order stays the same.
+     */
+    fun migrate(p: Project): Project {
+        if (p.tracks.none { t -> t.kind == TrackKind.OVERLAY && t.clips.any { laneKindFor(it) == TrackKind.IMAGE } }) return p
+        val out = ArrayList<Track>()
+        for (t in p.tracks) {
+            if (t.kind != TrackKind.OVERLAY) { out += t; continue }
+            val (images, rest) = t.clips.partition { laneKindFor(it) == TrackKind.IMAGE }
+            if (images.isEmpty()) { out += t; continue }
+            if (rest.isNotEmpty()) out += t.copy(clips = rest)
+            out += Track(kind = TrackKind.IMAGE, clips = images, muted = t.muted, hidden = t.hidden, locked = t.locked)
+        }
+        return p.copy(tracks = out)
+    }
+
+    // ---- several clips at once ---------------------------------------------------------------------
+
+    /** Applies [f] to every unlocked clip in [ids] (edits from a multi-selection: volume, filters, ...). */
+    fun updateClips(p: Project, ids: Set<String>, f: (Clip) -> Clip): Project {
+        var out = p
+        for (id in ids) out = updateClip(out, id, f)
+        return out
+    }
+
+    /**
+     * Moves the layer clips in [ids] by [deltaUs] together, keeping their spacing (main-track clips are skipped:
+     * the main track is magnetic, reorder those instead). The whole group stops at 0. A clip that would overlap
+     * another goes onto a new lane of its kind, as single moves do.
+     */
+    fun shiftClips(p: Project, ids: Set<String>, deltaUs: Long): Project {
+        val movers = p.tracks.filter { it.kind != TrackKind.MAIN && !it.locked }.flatMap { t -> t.clips.filter { it.id in ids } }
+        if (movers.isEmpty() || deltaUs == 0L) return p
+        val d = max(deltaUs, -movers.minOf { it.startUs })
+        // Move the clips nearest the direction of travel first, so the group doesn't collide with itself.
+        val order = if (d > 0) movers.sortedByDescending { it.startUs } else movers.sortedBy { it.startUs }
+        var out = p
+        for (c in order) out = moveOverlay(out, c.id, c.startUs + d, out.trackOf(c.id)?.id).first
+        return out
+    }
+
+    /** Splits every clip in [ids] that the time falls inside. */
+    fun splitClips(p: Project, ids: Set<String>, timeUs: Long): Project {
+        var out = p
+        for (id in ids) {
+            val c = out.clipById(id) ?: continue
+            if (timeUs > c.startUs && timeUs < c.endUs) out = split(out, id, timeUs).first
+        }
+        return out
+    }
+
+    /** Duplicates every clip in [ids]; returns the project and the copies' ids. */
+    fun duplicateClips(p: Project, ids: Set<String>): Pair<Project, Set<String>> {
+        var out = p
+        val copies = LinkedHashSet<String>()
+        for (id in ids) {
+            val (np, cid) = duplicate(out, id)
+            out = np
+            cid?.let { copies += it }
+        }
+        return out to copies
     }
 
     // ---- removing --------------------------------------------------------------------------------
@@ -405,7 +476,7 @@ object TimelineEdit {
         out = layoutMain(out)
         // Overlay tracks: trim or remove what is in the range, shift what is after.
         out = out.copy(tracks = out.tracks.map { t ->
-            if (t.kind == TrackKind.MAIN || t.locked) t else t.copy(clips = t.clips.mapNotNull { c -> cutOverlay(c, start, end, len) })
+            if (t.kind == TrackKind.MAIN || t.locked) t else t.copy(clips = t.clips.flatMap { c -> cutOverlay(c, start, end, len) })
         }.filter { it.kind == TrackKind.MAIN || it.clips.isNotEmpty() })
         out = out.copy(captions = out.captions.mapNotNull { c ->
             when {
@@ -449,22 +520,28 @@ object TimelineEdit {
         return replaceTrack(p, main.copy(clips = list))
     }
 
-    private fun cutOverlay(c: Clip, start: Long, end: Long, len: Long): Clip? = when {
-        c.endUs <= start -> c
-        c.startUs >= end -> c.copy(startUs = c.startUs - len)
-        c.startUs >= start && c.endUs <= end -> null
+    /**
+     * Removes [start, end) from a layer clip and closes the gap (what follows moves [len] earlier). A clip the
+     * range falls inside is cut in two with the middle taken out of its SOURCE too, exactly like the main track,
+     * so sound and picture on every lane stay in step (an extracted audio clip loses the same words).
+     */
+    private fun cutOverlay(c: Clip, start: Long, end: Long, len: Long): List<Clip> = when {
+        c.endUs <= start -> listOf(c)
+        c.startUs >= end -> listOf(c.copy(startUs = c.startUs - len))
+        c.startUs >= start && c.endUs <= end -> emptyList()
         c.startUs < start && c.endUs > end -> {
-            // The range is inside: shorten, keeping the source continuous after the cut (a jump cut).
-            c.copy(durationUs = c.durationUs - len)
+            val (a, rest) = splitClip(c, start - c.startUs) ?: return listOf(c.copy(durationUs = c.durationUs - len))
+            val b = splitClip(rest, end - rest.startUs)?.second
+            if (b == null) listOf(a) else listOf(a, b.copy(startUs = start))
         }
         c.startUs < start -> {
             val d = c.endUs - start
-            mapAnims(c.copy(durationUs = c.durationUs - d)) { Keyframes.retime(it, 0, c.durationUs - d) }
+            listOf(mapAnims(c.copy(durationUs = c.durationUs - d)) { Keyframes.retime(it, 0, c.durationUs - d) })
         }
         else -> {
             val d = end - c.startUs
             val split = splitClip(c, d)?.second
-            split?.copy(startUs = start) ?: c.copy(startUs = start, durationUs = max(MIN_CLIP_US, c.durationUs - d))
+            listOf(split?.copy(startUs = start) ?: c.copy(startUs = start, durationUs = max(MIN_CLIP_US, c.durationUs - d)))
         }
     }
 }

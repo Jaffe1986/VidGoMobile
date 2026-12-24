@@ -234,7 +234,11 @@ data class Clip(
 }
 
 @Serializable
-enum class TrackKind { MAIN, OVERLAY, TEXT, AUDIO }
+/**
+ * Lanes by content: MAIN (the story: videos and photos in order), OVERLAY (picture-in-picture video and effect
+ * layers), IMAGE (photo and sticker layers), TEXT, AUDIO. IMAGE is last so older project files still read.
+ */
+enum class TrackKind { MAIN, OVERLAY, TEXT, AUDIO, IMAGE }
 
 @Serializable
 data class Track(

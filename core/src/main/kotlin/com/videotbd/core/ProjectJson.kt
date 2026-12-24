@@ -22,6 +22,6 @@ object ProjectJson {
         val p = json.decodeFromString(Project.serializer(), text)
         if (p.format != Project.FORMAT) throw FormatException("Not a VidGO project")
         if (p.version > Project.VERSION) throw FormatException("Made by a newer version of VidGO")
-        return p
+        return TimelineEdit.migrate(p)
     }
 }
