@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.SpaceBar
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
@@ -91,10 +92,14 @@ import androidx.compose.material.icons.filled.FormatPaint
 import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -111,8 +116,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -237,10 +251,12 @@ fun EditorScreen(projectId: String, onBack: () -> Unit) {
     val selection by vm.selection.collectAsState()
     val menu by vm.menu.collectAsState()
     val busy by vm.busy.collectAsState()
+    val multiMode by vm.multiMode.collectAsState()
+    val batchEdit by vm.batchEdit.collectAsState()
     var renaming by remember { mutableStateOf(false) }
     // Kept across panels (the toolbar leaves composition while a panel is open); reset on a new selection or menu.
     val toolbarScroll = androidx.compose.foundation.rememberScrollState()
-    androidx.compose.runtime.LaunchedEffect(selection, menu) { toolbarScroll.scrollTo(0) }
+    androidx.compose.runtime.LaunchedEffect(selection, menu, multiMode, batchEdit) { toolbarScroll.scrollTo(0) }
 
     BackHandler {
         when {
@@ -248,6 +264,8 @@ fun EditorScreen(projectId: String, onBack: () -> Unit) {
             vm.eyedropper.value != null -> vm.eyedropper.value = null
             fullscreen -> vm.fullscreen.value = false
             panel != null -> vm.openPanel(null)
+            multiMode && batchEdit -> vm.closeBatchEdit()
+            multiMode -> vm.exitMulti()
             selection != Selection.None -> vm.select(Selection.None)
             menu != Menu.ROOT -> vm.menu.value = Menu.ROOT
             else -> { vm.saveNow(); onBack() }
@@ -276,8 +294,17 @@ fun EditorScreen(projectId: String, onBack: () -> Unit) {
                             }
                         } else {
                             Column {
-                                Timeline(vm, p, Modifier.fillMaxWidth().height(236.dp), onAddMain = actions.addMain, onAddAudio = { vm.menu.value = Menu.AUDIO })
-                                BottomToolbar(vm, p, actions, toolbarScroll)
+                                Timeline(
+                                    vm, p, Modifier.fillMaxWidth().height(236.dp), onAddMain = actions.addMain,
+                                    // The Audio menu lives in the root toolbar: leave multi-select and any selection to show it now
+                                    // (in multi-select its bar would hide it until Done, then pop up unasked).
+                                    onAddAudio = {
+                                        if (vm.multiMode.value) vm.exitMulti()
+                                        vm.select(Selection.None)
+                                        vm.menu.value = Menu.AUDIO
+                                    },
+                                )
+                                if (multiMode) MultiSelectBar(vm, p, toolbarScroll) else BottomToolbar(vm, p, actions, toolbarScroll)
                             }
                         }
                     }
@@ -355,38 +382,74 @@ private fun TransportRow(vm: EditorViewModel, p: Project, fullscreen: Boolean) {
     val canUndo by vm.canUndo.collectAsState()
     val canRedo by vm.canRedo.collectAsState()
     val selection by vm.selection.collectAsState()
+    val multiMode by vm.multiMode.collectAsState()
     val sel = (selection as? Selection.ClipSel)?.let { p.clipById(it.id) }
-    val keyable = sel != null && sel.hasPicture && sel.kind != ClipKind.ADJUSTMENT
-    val hasKey = keyable && remember(sel, playhead) { vm.hasTransformKeyAtPlayhead(sel!!) }
+    // One clip's keyframes: never in multi-select mode (its bar and panels act on every picked clip).
+    val keyable = !multiMode && sel != null && sel.hasPicture && sel.kind != ClipKind.ADJUSTMENT
+    val hasKey = keyable && remember(sel, playhead) { vm.hasTransformKeyAtPlayhead(sel) }
     val inClip = sel != null && playhead >= sel.startUs && playhead <= sel.endUs
 
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 48.dp).background(if (fullscreen) Color.Black else Palette.Bg0).padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            "${formatTime(playhead)} / ${formatTime(p.durationUs)}",
-            // May wrap after the slash at large font sizes rather than clip.
-            color = Palette.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 2,
-            modifier = Modifier.weight(1f).padding(start = 8.dp).playheadSemantics(vm, playhead, p.durationUs),
-            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-        )
-        Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { vm.togglePlay() }, contentAlignment = Alignment.Center) {
-            Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pause" else "Play", tint = Palette.Text, modifier = Modifier.size(32.dp))
-        }
-        // Full screen has room to keep Play centred.
-        if (fullscreen) Spacer(Modifier.weight(1f))
-        // Not weighted: the four buttons keep their 48 dp on a narrow phone (the time readout gives way).
-        Row(Modifier.padding(start = 4.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-            if (!fullscreen) {
-                IconButton(onClick = { vm.undo() }, enabled = canUndo) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo", tint = if (canUndo) Palette.Text else Palette.Border) }
-                IconButton(onClick = { vm.redo() }, enabled = canRedo) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo", tint = if (canRedo) Palette.Text else Palette.Border) }
-                IconButton(onClick = { vm.toggleKeyframe() }, enabled = keyable && inClip) {
-                    KeyDiamondIcon(filled = hasKey, enabled = keyable && inClip, contentDescription = if (hasKey) "Remove keyframe" else "Add keyframe")
+    // The time readout gets the room the buttons leave. Measured at the current font size, so the duration is never
+    // cut off: "time / duration" on one line, else the time over the duration, else (narrow phone, large font) a line
+    // of its own above the buttons.
+    // Tight lines (not the theme's 24 sp), so time over duration still fits the 48 dp row.
+    val readStyle = LocalTextStyle.current.merge(
+        TextStyle(fontSize = 12.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium, fontFamily = FontFamily.Monospace, letterSpacing = 0.sp),
+    )
+    val measurer = rememberTextMeasurer()
+    val total = formatTime(p.durationUs)
+    val now = formatTime(playhead)
+    // Monospace: the duration is as wide as any time up to it.
+    val stampPx = remember(total, readStyle, measurer) { measurer.measure(total, readStyle).size.width }
+    val linePx = remember(total, readStyle, measurer) { measurer.measure("$total / $total", readStyle).size.width }
+
+    @Composable
+    fun Readout(modifier: Modifier, stacked: Boolean, center: Boolean = false) = Text(
+        if (stacked) buildAnnotatedString { append(now); append("\n"); withStyle(SpanStyle(color = Palette.Muted)) { append(total) } }
+        else AnnotatedString("$now / $total"),
+        style = readStyle, color = Palette.Text, maxLines = 2, textAlign = if (center) TextAlign.Center else TextAlign.Start,
+        modifier = modifier.playheadSemantics(vm, playhead, p.durationUs),
+    )
+
+    BoxWithConstraints(Modifier.fillMaxWidth().background(if (fullscreen) Color.Black else Palette.Bg0)) {
+        // Beside the readout: the row's padding (16), the readout's own (8), Play, the buttons' row padding (4) and
+        // its 48 dp buttons. Full screen splits what's left with a spacer that keeps Play centred.
+        val buttons = if (fullscreen) 1 else 5
+        val fixed = 16.dp + 8.dp + 48.dp + 4.dp + 48.dp * buttons
+        val room = if (fullscreen) (maxWidth - fixed + 8.dp) / 2 - 8.dp else maxWidth - fixed
+        val roomPx = with(LocalDensity.current) { (room - 1.dp).toPx() }
+        val oneLine = linePx <= roomPx
+        val above = !oneLine && stampPx > roomPx
+        Column(Modifier.fillMaxWidth()) {
+            if (above) Readout(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp), stacked = false, center = true)
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (above) Spacer(Modifier.weight(1f)) else Readout(Modifier.weight(1f).padding(start = 8.dp), stacked = !oneLine)
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button) { vm.togglePlay() }, contentAlignment = Alignment.Center) {
+                    Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pause" else "Play", tint = Palette.Text, modifier = Modifier.size(32.dp))
                 }
-            }
-            IconButton(onClick = { vm.fullscreen.value = !fullscreen; if (!fullscreen) vm.select(Selection.None) }) {
-                Icon(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, if (fullscreen) "Exit full screen" else "Full screen", tint = Palette.Text)
+                // Full screen has room to keep Play centred.
+                if (fullscreen) Spacer(Modifier.weight(1f))
+                // Not weighted: the buttons keep their 48 dp on a narrow phone (the time readout gives way, see above).
+                Row(Modifier.padding(start = 4.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    if (!fullscreen) {
+                        // Multi-select: tap clips to pick several, then move, delete or edit them together.
+                        androidx.compose.material3.IconToggleButton(
+                            checked = multiMode,
+                            onCheckedChange = { on -> vm.pause(); if (on) vm.enterMulti() else vm.exitMulti() },
+                            modifier = Modifier.semantics { stateDescription = if (multiMode) "On" else "Off" },
+                        ) {
+                            Icon(Icons.Default.Checklist, "Select several clips", tint = if (multiMode) Palette.Accent else Palette.Text)
+                        }
+                        IconButton(onClick = { vm.undo() }, enabled = canUndo) { Icon(Icons.AutoMirrored.Filled.Undo, "Undo", tint = if (canUndo) Palette.Text else Palette.Border) }
+                        IconButton(onClick = { vm.redo() }, enabled = canRedo) { Icon(Icons.AutoMirrored.Filled.Redo, "Redo", tint = if (canRedo) Palette.Text else Palette.Border) }
+                        IconButton(onClick = { vm.toggleKeyframe() }, enabled = keyable && inClip) {
+                            KeyDiamondIcon(filled = hasKey, enabled = keyable && inClip, contentDescription = if (hasKey) "Remove keyframe" else "Add keyframe")
+                        }
+                    }
+                    IconButton(onClick = { vm.fullscreen.value = !fullscreen; if (!fullscreen) vm.select(Selection.None) }) {
+                        Icon(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, if (fullscreen) "Exit full screen" else "Full screen", tint = Palette.Text)
+                    }
+                }
             }
         }
     }
@@ -503,7 +566,12 @@ private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorAction
             Tool(Icons.Default.RecordVoiceOver, "Text to speech", badge = "AI") { open(Panel.Tts("")) },
             Tool(Icons.Default.Audiotrack, "Extract audio", enabled = p.main.clips.any { it.kind == ClipKind.VIDEO }) {
                 val c = p.main.clips.firstOrNull { playhead >= it.startUs && playhead < it.endUs && it.kind == ClipKind.VIDEO }
-                if (c == null) Errors.toast("Put the playhead over a video clip") else vm.edit { pr -> com.videotbd.core.TimelineEdit.detachAudio(pr, c.id).first }
+                when {
+                    c == null -> Errors.toast("Put the playhead over a video clip")
+                    // The core refuses (a locked clip can't be muted, so its sound would play twice): say why.
+                    p.main.locked -> Errors.toast(EditorViewModel.LANE_LOCKED)
+                    else -> vm.edit { pr -> com.videotbd.core.TimelineEdit.detachAudio(pr, c.id).first }
+                }
             },
         )
         menu == Menu.TEXT -> listOf(
@@ -542,6 +610,93 @@ private fun BottomToolbar(vm: EditorViewModel, p: Project, actions: EditorAction
         }
         Row(Modifier.weight(1f).horizontalScroll(scroll).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             for (t in tools) ToolButton(t.icon, t.label, t.onClick, enabled = t.enabled, badge = t.badge)
+        }
+    }
+}
+
+/**
+ * The bar shown in multi-select mode: a line with "N selected" (announced when it changes) and a hint, over the
+ * actions. First Edit, Delete, Split, Duplicate and Done, sharing the width, so every one is in reach without
+ * scrolling at any phone width or font size. Edit swaps in the clip tools that make sense for several clips at
+ * once (each applies to every suitable clip), in a row that scrolls between Back and Done.
+ */
+@Composable
+private fun MultiSelectBar(vm: EditorViewModel, p: Project, scroll: androidx.compose.foundation.ScrollState) {
+    val multi by vm.multi.collectAsState()
+    val batchEdit by vm.batchEdit.collectAsState()
+    val clips = multi.mapNotNull { p.clipById(it) }
+    val n = clips.size
+    val editing = batchEdit && n > 0
+    fun open(panel: Panel) = vm.openPanel(panel)
+    fun anySuits(panel: Panel) = clips.any { vm.suits(panel, it, p) }
+    val cuts = com.videotbd.app.editor.panels.rememberSpeechCuts()
+    com.videotbd.app.editor.panels.SpeechCutDialogs(vm, p, cuts)
+    @Composable
+    fun BarDivider() = Box(Modifier.width(1.dp).height(40.dp).background(Palette.Border))
+
+    Column(Modifier.fillMaxWidth().background(Palette.Bg1)) {
+        // One node for TalkBack, read again when the count changes.
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(if (n == 0) "Tap clips" else "$n selected", color = Palette.Text, fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            Text(
+                when {
+                    n == 0 -> "to select them"
+                    editing -> "Crop, Transform, Mask: one at a time"
+                    else -> "Hold and drag one to move all"
+                },
+                color = Palette.Muted, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(start = 8.dp),
+            )
+        }
+        if (editing) {
+            val tools = buildList {
+                if (anySuits(Panel.Volume)) add(Tool(Icons.Default.VolumeUp, "Volume") { open(Panel.Volume) })
+                if (anySuits(Panel.Speed)) add(Tool(Icons.Default.Speed, "Speed") { open(Panel.Speed) })
+                if (anySuits(Panel.CleanAudio)) add(Tool(Icons.Default.CleaningServices, "Clean audio") { open(Panel.CleanAudio) })
+                if (anySuits(Panel.VoiceFx)) add(Tool(Icons.Default.RecordVoiceOver, "Voice FX") { open(Panel.VoiceFx) })
+                if (anySuits(Panel.Filters)) add(Tool(Icons.Default.FilterVintage, "Filters") { open(Panel.Filters) })
+                if (anySuits(Panel.Adjust)) add(Tool(Icons.Default.Tune, "Adjust") { open(Panel.Adjust) })
+                if (anySuits(Panel.Effects)) add(Tool(Icons.Default.AutoAwesome, "Effects") { open(Panel.Effects) })
+                if (anySuits(Panel.Blend)) add(Tool(Icons.Default.Layers, "Blend") { open(Panel.Blend) })
+                // Silence and filler cuts searched only within the selected clips with sound (a video and the audio
+                // extracted from it, say); the cut ripples every lane so they stay in step.
+                if (clips.any { it.hasSound }) {
+                    add(Tool(Icons.Default.SpaceBar, "Silences", badge = "AI") { cuts.findSilences(vm) })
+                    add(Tool(Icons.Default.ContentCut, "Fillers", badge = "AI") { cuts.findFillerWords(vm) })
+                }
+                add(Tool(Icons.Default.ContentCut, "Split") { vm.splitMulti() })
+                add(Tool(Icons.Default.ContentCopy, "Duplicate") { vm.duplicateMulti() })
+                add(Tool(Icons.Default.Delete, "Delete") { vm.deleteMulti() })
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.width(48.dp).heightIn(min = 64.dp).clickable(role = Role.Button) { vm.closeBatchEdit() }, contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.ChevronLeft, "Back", tint = Palette.Text, modifier = Modifier.size(28.dp))
+                }
+                BarDivider()
+                Row(Modifier.weight(1f).horizontalScroll(scroll).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    for (t in tools) ToolButton(t.icon, t.label, t.onClick, enabled = t.enabled, badge = t.badge)
+                }
+                // Always in reach: leaves multi-select mode.
+                BarDivider()
+                ToolButton(Icons.Default.DoneAll, "Done", { vm.exitMulti() })
+            }
+        } else {
+            val tools = listOf(
+                Tool(Icons.Default.Edit, "Edit", enabled = n > 0) { vm.openBatchEdit() },
+                Tool(Icons.Default.Delete, "Delete", enabled = n > 0) { vm.deleteMulti() },
+                Tool(Icons.Default.ContentCut, "Split", enabled = n > 0) { vm.splitMulti() },
+                Tool(Icons.Default.ContentCopy, "Duplicate", enabled = n > 0) { vm.duplicateMulti() },
+            )
+            // Equal shares of the width instead of a scrolling row: on a narrow phone the buttons get a little closer.
+            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                for (t in tools) Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { ToolButton(t.icon, t.label, t.onClick, enabled = t.enabled) }
+                BarDivider()
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { ToolButton(Icons.Default.DoneAll, "Done", { vm.exitMulti() }) }
+            }
         }
     }
 }

@@ -91,6 +91,7 @@ object TimelineEdit {
 
     /** Adds media to the project and its clips to the main track at [index] (default: the end). */
     fun addToMain(p: Project, items: List<MediaItem>, index: Int = -1): Project {
+        if (p.main.locked) return p
         val clips = items.map { clipForMedia(it) }
         val list = p.main.clips.toMutableList()
         val at = if (index < 0 || index > list.size) list.size else index
@@ -321,6 +322,7 @@ object TimelineEdit {
     // ---- moving ----------------------------------------------------------------------------------
 
     fun reorderMain(p: Project, from: Int, to: Int): Project {
+        if (p.main.locked) return p
         val list = p.main.clips.toMutableList()
         if (from !in list.indices) return p
         val c = list.removeAt(from).copy(transitionIn = null)
@@ -336,6 +338,8 @@ object TimelineEdit {
     fun moveOverlay(p: Project, clipId: String, startUs: Long, trackId: String? = null): Pair<Project, String> {
         val from = p.trackOf(clipId) ?: return p to ""
         require(from.kind != TrackKind.MAIN)
+        // A locked lane keeps its clips (and nothing is moved into a locked lane, see target below).
+        if (from.locked) return p to from.id
         val clip = from.clips.first { it.id == clipId }.copy(startUs = max(0, startUs))
         val target = p.tracks.firstOrNull { it.id == (trackId ?: from.id) }?.takeIf { it.kind == from.kind && !it.locked } ?: from
         val removed = p.copy(tracks = p.tracks.map { t -> if (t.id == from.id) t.copy(clips = t.clips.filter { it.id != clipId }) else t })
@@ -352,6 +356,7 @@ object TimelineEdit {
 
     fun duplicate(p: Project, clipId: String): Pair<Project, String?> {
         val track = p.trackOf(clipId) ?: return p to null
+        if (track.locked) return p to null
         val c = track.clips.first { it.id == clipId }
         val copy = c.copy(id = newId(), startUs = c.endUs, transitionIn = null)
         if (track.kind == TrackKind.MAIN) {
@@ -391,6 +396,7 @@ object TimelineEdit {
      */
     fun freezeFrame(p: Project, clipId: String, timeUs: Long, holdUs: Long = 3_000_000): Pair<Project, String?> {
         val track = p.trackOf(clipId) ?: return p to null
+        if (track.locked) return p to null
         val c = track.clips.first { it.id == clipId }
         if (c.kind != ClipKind.VIDEO) return p to null
         val src = Speed.sourceTimeUs(c, timeUs - c.startUs)
@@ -415,6 +421,7 @@ object TimelineEdit {
     fun setTransition(p: Project, clipId: String, transition: Transition?): Project = updateClip(p, clipId) { it.copy(transitionIn = transition) }
 
     fun setTransitionAll(p: Project, transition: Transition?): Project {
+        if (p.main.locked) return p
         val main = p.main
         val clips = main.clips.mapIndexed { i, c -> if (i == 0) c else c.copy(transitionIn = transition) }
         return layoutMain(replaceTrack(p, main.copy(clips = clips)))
@@ -424,6 +431,8 @@ object TimelineEdit {
 
     /** Mutes a video clip and places its sound as an audio clip on an audio track. Returns the new clip id. */
     fun detachAudio(p: Project, clipId: String): Pair<Project, String?> {
+        // From a locked lane the video can't be muted, so its sound would play twice: refuse.
+        if (p.trackOf(clipId)?.locked == true) return p to null
         val c = p.clipById(clipId) ?: return p to null
         if (c.kind != ClipKind.VIDEO || c.freeze) return p to null
         val audio = Clip(kind = ClipKind.AUDIO, mediaId = c.mediaId, startUs = c.startUs, durationUs = c.durationUs,
@@ -433,6 +442,17 @@ object TimelineEdit {
     }
 
     fun replaceMedia(p: Project, clipId: String, m: MediaItem): Project {
+        val out = replaceMediaInPlace(p, clipId, m)
+        // A layer that became a photo (or a video) belongs on its own kind of lane.
+        val track = out.trackOf(clipId) ?: return out
+        val c = out.clipById(clipId) ?: return out
+        if (track.kind == TrackKind.MAIN || track.locked || laneKindFor(c) == track.kind) return out
+        val removed = out.copy(tracks = out.tracks.map { t -> if (t.id == track.id) t.copy(clips = t.clips.filter { it.id != clipId }) else t }
+            .filter { it.kind == TrackKind.MAIN || it.clips.isNotEmpty() })
+        return placeOverlay(removed, c, laneKindFor(c)).first
+    }
+
+    private fun replaceMediaInPlace(p: Project, clipId: String, m: MediaItem): Project {
         val withMedia = if (p.media.none { it.id == m.id }) p.copy(media = p.media + m) else p
         return updateClip(withMedia, clipId) { c ->
             val maxLen = if (m.kind == MediaKind.IMAGE) c.durationUs else min(c.durationUs, Speed.timelineLengthUs(c, m.durationUs))
@@ -457,10 +477,59 @@ object TimelineEdit {
      * Removes the given timeline ranges (start..end, end exclusive) from every track and the captions,
      * closing the gaps: what follows moves earlier. Used by text-based editing and silence removal.
      */
-    fun rippleDeleteRanges(p: Project, ranges: List<LongRange>): Project {
+    fun rippleDeleteRanges(p: Project, ranges: List<LongRange>): Project = rippleDeleteRanges(p, ranges, emptySet()).first
+
+    /**
+     * The same cut, also returning what became of the clips in [follow]: every piece they were cut into that is
+     * still there (a multi-selection stays on all of its pieces, so a second cut searches all of them again).
+     */
+    fun rippleDeleteRanges(p: Project, ranges: List<LongRange>, follow: Set<String>): Pair<Project, Set<String>> {
+        // A locked Video lane can't be cut, and cutting only the other lanes would pull captions, layers and
+        // markers out of step with it, so nothing changes. (Locked layer lanes are simply left out, below.)
+        if (p.main.locked) return p to follow
         var out = p
+        var ids = follow
         // Latest first, so earlier ranges keep their times.
-        for (r in mergeRanges(ranges).asReversed()) out = rippleDeleteRange(out, r.first, r.last)
+        for (r in wholeCuts(p, ranges).asReversed()) {
+            val next = rippleDeleteRange(out, r.first, r.last)
+            ids = piecesOf(ids, out, next)
+            out = next
+        }
+        return out to ids
+    }
+
+    /**
+     * [ranges] merged, and widened over slivers too short to be a clip: under half of [MIN_CLIP_US] left at the edge
+     * of a main clip or between two cuts. The main track drops those, so every other lane must lose them too, or it
+     * would fall out of step with the picture.
+     */
+    private fun wholeCuts(p: Project, ranges: List<LongRange>): List<LongRange> {
+        val sliver = MIN_CLIP_US / 2
+        val out = mutableListOf<LongRange>()
+        for (r in mergeRanges(ranges)) {
+            val s = p.main.clips.firstOrNull { r.first - it.startUs in 1 until sliver }?.startUs ?: r.first
+            val e = p.main.clips.firstOrNull { it.endUs - r.last in 1 until sliver }?.endUs ?: r.last
+            val last = out.lastOrNull()
+            if (last != null && s - last.last < sliver) out[out.size - 1] = last.first..max(last.last, e) else out.add(s..e)
+        }
+        return out
+    }
+
+    /**
+     * [ids] after one range was cut ([before] to [after]). A clip cut in two keeps its id on the first piece and the
+     * new one comes right after it, so a new id belongs with the clip before it on the lane.
+     */
+    private fun piecesOf(ids: Set<String>, before: Project, after: Project): Set<String> {
+        if (ids.isEmpty()) return ids
+        val known = before.tracks.flatMapTo(HashSet()) { t -> t.clips.map { it.id } }
+        val out = LinkedHashSet<String>()
+        for (t in after.tracks) {
+            var mine = false
+            for (c in t.clips) {
+                if (c.id in known) mine = c.id in ids
+                if (mine) out += c.id
+            }
+        }
         return out
     }
 
@@ -513,7 +582,8 @@ object TimelineEdit {
                 splitClip(rest, e - rest.startUs)?.second?.let { parts.add(it.copy(transitionIn = null)) }
             }
         } else if (e < c.endUs) {
-            splitClip(c, e - c.startUs)?.second?.let { parts.add(it.copy(transitionIn = c.transitionIn)) }
+            // The clip lost its head: what is left is still that clip.
+            splitClip(c, e - c.startUs)?.second?.let { parts.add(it.copy(id = c.id, transitionIn = c.transitionIn)) }
         }
         list.removeAt(i)
         list.addAll(i, parts)
@@ -530,7 +600,9 @@ object TimelineEdit {
         c.startUs >= end -> listOf(c.copy(startUs = c.startUs - len))
         c.startUs >= start && c.endUs <= end -> emptyList()
         c.startUs < start && c.endUs > end -> {
-            val (a, rest) = splitClip(c, start - c.startUs) ?: return listOf(c.copy(durationUs = c.durationUs - len))
+            // Too little before the range to be a clip: the clip loses its head (and with it that much of its source).
+            val (a, rest) = splitClip(c, start - c.startUs)
+                ?: return listOfNotNull(splitClip(c, end - c.startUs)?.second?.copy(id = c.id, startUs = start))
             val b = splitClip(rest, end - rest.startUs)?.second
             if (b == null) listOf(a) else listOf(a, b.copy(startUs = start))
         }
@@ -541,7 +613,7 @@ object TimelineEdit {
         else -> {
             val d = end - c.startUs
             val split = splitClip(c, d)?.second
-            listOf(split?.copy(startUs = start) ?: c.copy(startUs = start, durationUs = max(MIN_CLIP_US, c.durationUs - d)))
+            listOf(split?.copy(id = c.id, startUs = start) ?: c.copy(startUs = start, durationUs = max(MIN_CLIP_US, c.durationUs - d)))
         }
     }
 }

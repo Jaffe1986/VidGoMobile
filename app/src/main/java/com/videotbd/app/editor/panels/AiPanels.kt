@@ -242,14 +242,7 @@ fun AiToolsPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
     if (silence) SilenceDialog(vm, p, words) { silence = false }
     speechBlocks?.let { blocks -> SilenceDialog(vm, p, blocks) { speechBlocks = null } }
     fillers?.let { ranges ->
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { fillers = null },
-            title = { Text("Remove fillers?") },
-            text = { Text(if (ranges.isEmpty()) "No filler words found." else "${ranges.size} found · saves ${formatSeconds(ranges.sumOf { it.last - it.first })}") },
-            confirmButton = { androidx.compose.material3.TextButton(enabled = ranges.isNotEmpty(), onClick = { vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }; fillers = null }) { Text("Remove") } },
-            dismissButton = { androidx.compose.material3.TextButton(onClick = { fillers = null }) { Text("Cancel") } },
-            containerColor = Palette.Surface1,
-        )
+        FillersDialog(vm, ranges) { fillers = null }
     }
     if (normalize) {
         androidx.compose.material3.AlertDialog(
@@ -314,6 +307,22 @@ private fun autoDuck(vm: EditorViewModel) {
     }
 }
 
+/**
+ * The clips a pause or filler cut is limited to: the multi-selection when one is active (the user picked what the
+ * option should affect), else empty, meaning every clip that carries speech (see Transcript.speechSpans).
+ */
+internal fun cutScope(vm: EditorViewModel): Set<String> = if (vm.multiMode.value) vm.multi.value else emptySet()
+
+/**
+ * Ripple-cuts [ranges] out of every lane (one undo step). Returns false, with a message, when the Video lane is
+ * locked: core refuses that cut, since cutting only the other lanes would pull them out of step with the video.
+ */
+internal fun cutRanges(vm: EditorViewModel, ranges: List<LongRange>): Boolean {
+    if (vm.current?.main?.locked == true) { Errors.toast("The Video lane is locked. Unlock it to cut."); return false }
+    vm.cutRanges(ranges)
+    return true
+}
+
 /** Language for the filler pass: the phone's, if VidGO knows its fillers, else English. */
 private fun fillerLanguage(): String = java.util.Locale.getDefault().language.takeIf { it in Transcript.fillers } ?: "en"
 
@@ -330,7 +339,9 @@ internal fun findFillers(vm: EditorViewModel, onFound: (List<LongRange>) -> Unit
         com.videotbd.ai.Transcriber(ctx).findFillers(p0, lang, model) { pr.report(0.3f + it * 0.7f) }
     }) { r ->
         @Suppress("UNCHECKED_CAST")
-        onFound(r as? List<LongRange> ?: return@run)
+        val ranges = r as? List<LongRange> ?: return@run
+        val p = vm.current ?: p0
+        onFound(Transcript.restrict(ranges, Transcript.speechSpans(p, cutScope(vm))))
     }
 }
 
@@ -358,8 +369,7 @@ private fun silencesFromSpeech(vm: EditorViewModel) {
         val words = speech.map { com.videotbd.core.Word("", it.first, it.last) }
         val ranges = Transcript.silenceRanges(words, p0.durationUs)
         if (ranges.isEmpty()) { Errors.toast("No long pauses"); return@run }
-        vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }
-        Errors.toast("Removed ${ranges.size} pauses · ${formatSeconds(ranges.sumOf { it.last - it.first })}")
+        if (cutRanges(vm, ranges)) Errors.toast("Removed ${ranges.size} pauses · ${formatSeconds(ranges.sumOf { it.last - it.first })}")
     }
 }
 
@@ -512,4 +522,37 @@ private fun speak(vm: EditorViewModel, text: String, voice: com.videotbd.vision.
     }
     if (voice.installed) synth()
     else Jobs.run(vm, "Downloading voice", "voice", { ctx, pr -> com.videotbd.vision.Tts.download(ctx, voice) { pr.report(it) } }) { synth() }
+}
+
+/** Confirms a filler cut found by [findFillers]. */
+@Composable
+internal fun FillersDialog(vm: EditorViewModel, ranges: List<LongRange>, onDismiss: () -> Unit) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Remove fillers?") },
+        text = { Text(if (ranges.isEmpty()) "No filler words found." else "${ranges.size} found · saves ${formatSeconds(ranges.sumOf { it.last - it.first })}") },
+        confirmButton = { androidx.compose.material3.TextButton(enabled = ranges.isNotEmpty(), onClick = { onDismiss(); if (cutRanges(vm, ranges)) Errors.toast("Removed ${ranges.size} fillers") }) { Text("Remove") } },
+        dismissButton = { androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Cancel") } },
+        containerColor = Palette.Surface1,
+    )
+}
+
+/**
+ * "Silences" and "Fillers" in the multi-select batch bar: what was found, waiting for the user to confirm.
+ * The search and the cut keep to the selected clips (see [cutScope]); the cut itself ripples every lane.
+ */
+class SpeechCuts {
+    var blocks by mutableStateOf<List<com.videotbd.core.Word>?>(null)
+    var fillers by mutableStateOf<List<LongRange>?>(null)
+    fun findSilences(vm: EditorViewModel) = findSpeech(vm) { blocks = it }
+    fun findFillerWords(vm: EditorViewModel) = findFillers(vm) { fillers = it }
+}
+
+@Composable
+fun rememberSpeechCuts(): SpeechCuts = remember { SpeechCuts() }
+
+@Composable
+fun SpeechCutDialogs(vm: EditorViewModel, p: Project, cuts: SpeechCuts) {
+    cuts.blocks?.let { SilenceDialog(vm, p, it) { cuts.blocks = null } }
+    cuts.fillers?.let { FillersDialog(vm, it) { cuts.fillers = null } }
 }

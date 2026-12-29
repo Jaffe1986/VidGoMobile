@@ -252,4 +252,78 @@ class TimelineEditTest {
         assertEquals(1, copies.size)
         assertTrue(p3.clipById(copies.first()) != null)
     }
+
+    @Test
+    fun lockedLanesAreLeftAlone() {
+        var p = TimelineEdit.addToMain(Project(), listOf(v1, v2))
+        val (p1, pip) = TimelineEdit.addOverlayMedia(p, v2, 0)
+        p = p1.copy(tracks = p1.tracks.map { it.copy(locked = true) })
+        val mainIds = p.main.clips.map { it.id }
+        assertEquals(mainIds, TimelineEdit.reorderMain(p, 1, 0).main.clips.map { it.id })
+        assertEquals(p, TimelineEdit.addToMain(p, listOf(img)))
+        assertEquals(null, TimelineEdit.duplicate(p, mainIds[0]).second)
+        assertEquals(null, TimelineEdit.freezeFrame(p, mainIds[0], 2 * sec).second)
+        assertEquals(p, TimelineEdit.setTransitionAll(p, Transition()))
+        assertEquals(null, TimelineEdit.detachAudio(p, mainIds[0]).second)
+        val (moved, tid) = TimelineEdit.moveOverlay(p, pip, 5 * sec)
+        assertEquals(0L, moved.clipById(pip)!!.startUs)
+        assertEquals(p.trackOf(pip)!!.id, tid)
+        // A locked Video lane refuses ripple cuts outright (captions and layers would drift from it)...
+        assertEquals(p, TimelineEdit.rippleDeleteRanges(p, listOf(1 * sec..2 * sec)))
+        // ...while a locked layer lane is just left out of them.
+        val mainOpen = p.copy(tracks = p.tracks.map { if (it.kind == TrackKind.MAIN) it.copy(locked = false) else it })
+        val cut = TimelineEdit.rippleDeleteRanges(mainOpen, listOf(1 * sec..2 * sec))
+        assertEquals(mainOpen.durationUs - sec, cut.durationUs)
+        assertEquals(mainOpen.clipById(pip), cut.clipById(pip))
+    }
+
+    @Test
+    fun replacingAnOverlayVideoWithAPhotoMovesItToAnImageLane() {
+        var p = TimelineEdit.addToMain(Project(), listOf(v1))
+        val (p1, pip) = TimelineEdit.addOverlayMedia(p, v2, 0)
+        p = TimelineEdit.replaceMedia(p1, pip, img)
+        assertEquals(TrackKind.IMAGE, p.trackOf(pip)!!.kind)
+        assertEquals(ClipKind.IMAGE, p.clipById(pip)!!.kind)
+        assertEquals(0, p.tracks.count { it.kind == TrackKind.OVERLAY })
+    }
+
+    @Test
+    fun cutsNearAClipEdgeKeepTheExtractedAudioInStep() {
+        // Slivers under 50 ms at a clip's edge or between two cuts are dropped from the video; the sound must lose them too.
+        val p0 = TimelineEdit.addToMain(Project(), listOf(v1))
+        val (p, aid) = TimelineEdit.detachAudio(p0, p0.main.clips[0].id)
+        assertTrue(aid != null)
+        val end = p.durationUs
+        for (ranges in listOf(
+            listOf(20_000L..2 * sec),
+            listOf(5 * sec..end - 20_000L),
+            listOf(2 * sec..3 * sec, 3_030_000L..4 * sec),
+            listOf(20_000L..1 * sec, 4 * sec..5 * sec),
+        )) {
+            val out = TimelineEdit.rippleDeleteRanges(p, ranges)
+            val audio = out.tracks.first { it.kind == TrackKind.AUDIO }.clips
+            val key = { c: Clip -> Triple(c.startUs, c.durationUs, c.sourceInUs) }
+            assertEquals("$ranges", out.main.clips.map(key), audio.map(key))
+        }
+    }
+
+    @Test
+    fun aSelectionFollowsEveryPieceOfTheClipsItCuts() {
+        val p0 = TimelineEdit.addToMain(Project(), listOf(v1, v2))
+        val (vid, other) = p0.main.clips.map { it.id }
+        val (p, aid) = TimelineEdit.detachAudio(p0, vid)
+        // Cuts at the head, twice in the middle, and one that then removes the whole first piece.
+        val cuts = listOf(0L..1 * sec, 2 * sec..3 * sec, 5 * sec..6 * sec)
+        val (out, ids) = TimelineEdit.rippleDeleteRanges(p, cuts, setOf(vid, aid!!))
+        assertEquals(TimelineEdit.rippleDeleteRanges(p, cuts).durationUs, out.durationUs)
+        val audio = out.tracks.first { it.kind == TrackKind.AUDIO }.clips.map { it.id }
+        val video = out.main.clips.filter { it.mediaId == v1.id }.map { it.id }
+        assertEquals(3, video.size)
+        assertEquals((video + audio).toSet(), ids)
+        assertFalse(other in ids)
+        // A clip cut away completely is no longer in the selection; one that only lost its head keeps its id.
+        val v2Start = p.clipById(other)!!.startUs
+        assertEquals(emptySet<String>(), TimelineEdit.rippleDeleteRanges(p, listOf(v2Start..p.durationUs), setOf(other)).second)
+        assertEquals(setOf(other), TimelineEdit.rippleDeleteRanges(p, listOf(v2Start..v2Start + sec), setOf(other)).second)
+    }
 }

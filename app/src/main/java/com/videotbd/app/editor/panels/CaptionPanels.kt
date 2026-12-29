@@ -459,8 +459,7 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             AccentButton("Delete ${selected.size}", enabled = selected.isNotEmpty(), height = 44.dp, icon = Icons.Default.Delete, onClick = {
                 val ranges = Transcript.wordRanges(words, selected)
-                vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }
-                selected = emptySet()
+                if (cutRanges(vm, ranges)) selected = emptySet()
             })
             GhostButton("Fillers", onClick = { findFillers(vm) { confirm = "fillers" to it } })
             GhostButton("Silences", onClick = { findSpeech(vm) { silenceBlocks = it } })
@@ -478,7 +477,7 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
                 }
             },
             confirmButton = {
-                TextButton(enabled = ranges.isNotEmpty(), onClick = { vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }; confirm = null; Errors.toast("Removed ${ranges.size} $what") }) { Text("Remove") }
+                TextButton(enabled = ranges.isNotEmpty(), onClick = { confirm = null; if (cutRanges(vm, ranges)) Errors.toast("Removed ${ranges.size} $what") }) { Text("Remove") }
             },
             dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } },
             containerColor = Palette.Surface1,
@@ -490,14 +489,22 @@ fun TranscriptPanel(vm: EditorViewModel, p: Project, close: () -> Unit) {
 @Composable
 fun SilenceDialog(vm: EditorViewModel, p: Project, words: List<com.videotbd.core.Word>, onDismiss: () -> Unit) {
     var gap by remember { mutableStateOf(0.7f) }
-    val ranges = remember(gap, words) { Transcript.silenceRanges(words, p.durationUs, (gap * 1e6).toLong()) }
+    // Only where there is speech-bearing sound (never a silent photo), or inside the multi-selection.
+    val scope = cutScope(vm)
+    val ranges = remember(gap, words, scope, p) {
+        Transcript.restrict(Transcript.silenceRanges(words, p.durationUs, (gap * 1e6).toLong()), Transcript.speechSpans(p, scope))
+    }
     val saved = ranges.sumOf { it.last - it.first }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Remove silences") },
         text = {
             Column {
-                Text("Pauses longer than the minimum are cut, keeping a little air.", color = Palette.Muted, fontSize = 13.sp)
+                Text(
+                    if (scope.isEmpty()) "Pauses longer than the minimum are cut from clips with speech, keeping a little air. Photos and music are left alone."
+                    else "Pauses longer than the minimum are cut inside the ${scope.size} selected clips, keeping a little air. Every lane is cut the same, so they stay in sync.",
+                    color = Palette.Muted, fontSize = 13.sp,
+                )
                 Text("Minimum pause: %.1f s".format(gap), color = Palette.Text, fontSize = 14.sp, modifier = Modifier.padding(top = 12.dp))
                 androidx.compose.material3.Slider(
                     value = gap, onValueChange = { gap = it }, valueRange = 0.3f..3f,
@@ -508,7 +515,7 @@ fun SilenceDialog(vm: EditorViewModel, p: Project, words: List<com.videotbd.core
             }
         },
         confirmButton = {
-            TextButton(enabled = ranges.isNotEmpty(), onClick = { vm.edit { TimelineEdit.rippleDeleteRanges(it, ranges) }; onDismiss(); Errors.toast("Removed ${ranges.size} silences") }) { Text("Remove") }
+            TextButton(enabled = ranges.isNotEmpty(), onClick = { onDismiss(); if (cutRanges(vm, ranges)) Errors.toast("Removed ${ranges.size} silences") }) { Text("Remove") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
         containerColor = Palette.Surface1,

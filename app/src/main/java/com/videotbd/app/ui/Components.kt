@@ -133,6 +133,9 @@ fun ToolButton(
     }
 }
 
+/** A line under every panel title (e.g. "Editing 3 clips" while a multi-selection is edited together). */
+val LocalPanelSubtitle = androidx.compose.runtime.compositionLocalOf<String?> { null }
+
 /** The bottom panel frame: a title row with close (X) and done (check). */
 @Composable
 fun PanelScaffold(
@@ -145,10 +148,14 @@ fun PanelScaffold(
     Column(modifier.fillMaxWidth().background(Palette.Bg1)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.width(12.dp))
-            Text(
-                title, style = androidx.compose.material3.MaterialTheme.typography.titleMedium, color = Palette.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).semantics { heading() },
-            )
+            val subtitle = LocalPanelSubtitle.current
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title, style = androidx.compose.material3.MaterialTheme.typography.titleMedium, color = Palette.Text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { heading() },
+                )
+                if (subtitle != null) Text(subtitle, fontSize = 12.sp, color = Palette.Accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             actions()
             IconButton(onClick = onClose) { Icon(Icons.Default.Check, "Done", tint = Palette.Accent) }
         }

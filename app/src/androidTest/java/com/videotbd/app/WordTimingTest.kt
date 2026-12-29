@@ -159,9 +159,11 @@ class WordTimingTest {
         assertEquals(950_000L, saved.words[1].startUs)
         assertTrue(saved.words[1].manual)
 
-        // Reset: back to the automatic timing.
+        // Reset: back to the automatic timing from before the first hand edit (core keeps it), not where the
+        // hand edits left the words.
         rule.onNodeWithText("Reset timing").click()
-        node("Word 1 timing, Test, 0.55 to 0.95 seconds").assertExists()
+        node("Word 1 timing, Test, 0.50 to 0.90 seconds").assertExists()
+        node("Word 2 timing, caption, 0.90 to 1.50 seconds").assertExists()
         node("Word 1, Test").assertExists()
         assertTrue(storedCaption().words.none { it.manual })
 

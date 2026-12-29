@@ -144,10 +144,13 @@ fun Scroll(content: @Composable () -> Unit) {
 
 @Composable
 fun SpeedPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
-    var tab by remember { mutableIntStateOf(if (c.speedCurve.isNotEmpty()) 1 else 0) }
+    val batch = LocalBatchEdit.current
+    var tab by remember { mutableIntStateOf(if (c.speedCurve.isNotEmpty() && !batch) 1 else 0) }
     val key = "speed-${c.id}"
+    // Constant speed goes to every selected clip in a batch edit; curves, reverse and freeze are per clip.
+    fun setSpeedAll(p0: Project, s: Float): Project = vm.targetsFor(c).fold(p0) { acc, id -> TimelineEdit.setSpeed(acc, id, s) }
     PanelScaffold("Speed", close) {
-        PillRow {
+        if (!batch) PillRow {
             Pill("Normal", tab == 0, { tab = 0 })
             Pill("Curve", tab == 1, { tab = 1 })
         }
@@ -159,20 +162,22 @@ fun SpeedPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
             if (tab == 0) {
                 val v = log10(c.speed.coerceIn(0.1f, 100f))
                 ValueSlider("Speed", if (c.speedCurve.isEmpty()) v else 0f, -1f..2f,
-                    onChange = { nv -> vm.edit(key) { TimelineEdit.setSpeed(it, c.id, snapSpeed(10f.pow(nv))) } },
+                    onChange = { nv -> vm.edit(key) { setSpeedAll(it, snapSpeed(10f.pow(nv))) } },
                     onDone = { vm.seal() }, display = { formatSpeed(10f.pow(it)) })
                 PillRow {
                     for (s in listOf(0.25f, 0.5f, 1f, 1.5f, 2f, 3f, 5f, 10f, 100f)) {
-                        Pill(formatSpeed(s), c.speedCurve.isEmpty() && abs(c.speed - s) < 0.01f, { vm.edit { TimelineEdit.setSpeed(it, c.id, s) } })
+                        Pill(formatSpeed(s), c.speedCurve.isEmpty() && abs(c.speed - s) < 0.01f, { vm.edit { setSpeedAll(it, s) } })
                     }
                 }
                 Text("Duration ${formatSeconds(c.durationUs)} · source ${formatSeconds(Speed.sourceSpanUs(c))}", color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
-                if (c.kind == ClipKind.VIDEO) {
+                if (batch) ToggleRow("Keep pitch", c.audio.pitchKeep, { k -> vm.editTargets(c) { it.copy(audio = it.audio.copy(pitchKeep = k)) } })
+                else if (c.kind == ClipKind.VIDEO) {
                     ToggleRow("Reverse", c.reversed, { r -> vm.edit { TimelineEdit.setReversed(it, c.id, r) } })
-                    ToggleRow("Keep pitch", c.audio.pitchKeep, { k -> vm.editClip { it.copy(audio = it.audio.copy(pitchKeep = k)) } })
+                    ToggleRow("Keep pitch", c.audio.pitchKeep, { k -> vm.editTargets(c) { it.copy(audio = it.audio.copy(pitchKeep = k)) } })
                     Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
                         GhostButton("Freeze frame (3 s)", icon = Icons.Default.AcUnit, onClick = {
                             val t = vm.playhead.value
+                            if (lockedLane(p, c.id)) return@GhostButton
                             if (t <= c.startUs || t >= c.endUs) Errors.toast("Move the playhead over the clip")
                             else {
                                 var id: String? = null
@@ -181,7 +186,7 @@ fun SpeedPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
                             }
                         })
                     }
-                } else ToggleRow("Keep pitch", c.audio.pitchKeep, { k -> vm.editClip { it.copy(audio = it.audio.copy(pitchKeep = k)) } })
+                } else ToggleRow("Keep pitch", c.audio.pitchKeep, { k -> vm.editTargets(c) { it.copy(audio = it.audio.copy(pitchKeep = k)) } })
             } else {
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Tile("None", c.speedCurve.isEmpty(), { vm.edit { TimelineEdit.setSpeedCurve(it, c.id, emptyList()) } }) {
@@ -287,28 +292,43 @@ private fun CurveEditor(curve: List<SpeedPoint>, onChange: (List<SpeedPoint>) ->
 
 @Composable
 fun VolumePanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
+    val bt = LocalBatchTargets.current
+    val targets = bt?.clips ?: listOf(c)
     val key = "vol-${c.id}"
-    val t = vm.localTime(c)
+    // In a batch the slider shows the first clip a change reaches (see panelAnim): keyframed clips the playhead
+    // isn't over keep their keys, and the note under the slider says how many.
+    val vol = bt?.reach { it.audio.volumeDb }
+    val vc = vol?.shown ?: c
+    val t = vm.localTime(vc)
     val maxFade = minOf(5_000_000L, c.durationUs / 2).toFloat() / 1_000_000f
+    val muted = targets.count { it.audio.muted }
     PanelScaffold("Volume", close) {
         Scroll {
-            ValueSlider("Volume", c.audio.volumeDb.at(t), -60f..15f,
-                onChange = { v -> val sv = if (abs(v) < 0.8f) 0f else v; vm.editClip(key) { it.copy(audio = it.audio.copy(volumeDb = vm.setAnim(it.audio.volumeDb, it, sv))) } },
-                onDone = { vm.seal() }, display = { if (it <= -59.5f) "-inf" else "%+.1f dB".format(it) }, enabled = !c.audio.muted)
-            if (c.audio.volumeDb.animated) Text("Volume is keyframed (e.g. ducking): changes set a key at the playhead.", color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
+            ValueSlider("Volume", vc.audio.volumeDb.at(t), -60f..15f,
+                onChange = { v ->
+                    val sv = if (abs(v) < 0.8f) 0f else v
+                    vm.editTargets(c, key) { cl -> vm.panelAnim(bt != null, cl.audio.volumeDb, cl, sv)?.let { cl.copy(audio = cl.audio.copy(volumeDb = it)) } ?: cl }
+                },
+                onDone = { vm.seal() }, display = { if (it <= -59.5f) "-inf" else "%+.1f dB".format(it) },
+                enabled = muted < targets.size && (vol == null || vol.shown != null))
+            val note = if (vol != null) vol.note("Volume") else if (c.audio.volumeDb.animated) "Volume is keyframed (e.g. ducking): changes set a key at the playhead." else null
+            if (note != null) Text(note, color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
             ValueSlider("Fade in", c.audio.fadeInUs / 1e6f, 0f..maxFade.coerceAtLeast(0.1f),
-                onChange = { v -> vm.editClip("$key-fi") { it.copy(audio = it.audio.copy(fadeInUs = (v * 1e6).toLong())) } }, onDone = { vm.seal() }, display = { "%.1fs".format(it) })
+                onChange = { v -> vm.editTargets(c, "$key-fi") { it.copy(audio = it.audio.copy(fadeInUs = minOf((v * 1e6).toLong(), it.durationUs / 2))) } }, onDone = { vm.seal() }, display = { "%.1fs".format(it) })
             ValueSlider("Fade out", c.audio.fadeOutUs / 1e6f, 0f..maxFade.coerceAtLeast(0.1f),
-                onChange = { v -> vm.editClip("$key-fo") { it.copy(audio = it.audio.copy(fadeOutUs = (v * 1e6).toLong())) } }, onDone = { vm.seal() }, display = { "%.1fs".format(it) })
-            ToggleRow("Mute", c.audio.muted, { m -> vm.editClip { it.copy(audio = it.audio.copy(muted = m)) } })
+                onChange = { v -> vm.editTargets(c, "$key-fo") { it.copy(audio = it.audio.copy(fadeOutUs = minOf((v * 1e6).toLong(), it.durationUs / 2))) } }, onDone = { vm.seal() }, display = { "%.1fs".format(it) })
+            // In a batch: on when every clip is muted; a tap on a mixed selection mutes them all.
+            ToggleRow("Mute", muted == targets.size, { m -> vm.editTargets(c) { it.copy(audio = it.audio.copy(muted = m)) } },
+                sub = if (muted in 1 until targets.size) "$muted of ${targets.size} clips muted" else null)
             if (c.audio.normalizeDb != 0f) Text("Loudness normalized: %+.1f dB".format(c.audio.normalizeDb), color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp))
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!LocalBatchEdit.current) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (c.kind == ClipKind.VIDEO && !c.freeze) GhostButton("Detach audio", icon = Icons.AutoMirrored.Filled.CallSplit, onClick = {
+                    if (lockedLane(p, c.id)) return@GhostButton
                     var id: String? = null
                     vm.edit { pr -> TimelineEdit.detachAudio(pr, c.id).also { id = it.second }.first }
                     id?.let { vm.selectClip(it); Errors.toast("Audio detached to its own track") }
                 })
-                GhostButton("Normalize", icon = Icons.Default.Hearing, onClick = { normalizeClip(vm, c.id) })
+                GhostButton("Normalize", icon = Icons.Default.Hearing, onClick = { if (!lockedLane(p, c.id)) normalizeClip(vm, c.id) })
             }
         }
     }
@@ -472,6 +492,7 @@ fun TransitionPanel(vm: EditorViewModel, p: Project, clipId: String, close: () -
         Text(
             "Apply to all", color = Palette.Accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(role = Role.Button) {
+                if (lockedLane(p, clipId)) return@clickable
                 vm.edit { TimelineEdit.setTransitionAll(it, tr) }
                 Errors.toast(if (tr == null) "Removed all transitions" else "Applied to all cuts")
             }.minimumInteractiveComponentSize().padding(horizontal = 10.dp, vertical = 8.dp),
@@ -489,11 +510,13 @@ fun TransitionPanel(vm: EditorViewModel, p: Project, clipId: String, close: () -
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly, verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Tile("None", tr == null, { vm.edit { TimelineEdit.setTransition(it, clipId, null) } }) { Text("—", color = Palette.Muted, fontSize = 20.sp) }
+                Tile("None", tr == null, { if (!lockedLane(p, clipId)) vm.edit { TimelineEdit.setTransition(it, clipId, null) } }) { Text("—", color = Palette.Muted, fontSize = 20.sp) }
                 for (info in TransitionCatalog.all) {
                     Tile(info.name, tr?.type == info.id, {
-                        vm.edit { TimelineEdit.setTransition(it, clipId, Transition(info.id, duration.coerceAtMost(maxD))) }
-                        vm.seek((c.startUs - 300_000).coerceAtLeast(0), true)
+                        if (!lockedLane(p, clipId)) {
+                            vm.edit { TimelineEdit.setTransition(it, clipId, Transition(info.id, duration.coerceAtMost(maxD))) }
+                            vm.seek((c.startUs - 300_000).coerceAtLeast(0), true)
+                        }
                     }) { TransitionGlyph(info.id) }
                 }
             }
@@ -535,12 +558,18 @@ fun TransitionGlyph(id: String) {
 
 @Composable
 fun BlendPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
-    val t = vm.localTime(c)
+    val bt = LocalBatchTargets.current
+    // Opacity is keyed by the keyframe diamond: in a batch the slider shows the first clip a change reaches (see panelAnim).
+    val op = bt?.reach { it.transform.opacity }
+    val oc = op?.shown ?: c
+    val t = vm.localTime(oc)
     PanelScaffold("Blend", close) {
         Scroll {
-            PillRow { for (m in BlendMode.entries) Pill(cap(m.name.lowercase()), c.blend == m, { vm.editClip { it.copy(blend = m) } }) }
-            ValueSlider("Opacity", c.transform.opacity.at(t) * 100, 0f..100f,
-                { v -> vm.editClip("op-${c.id}") { it.copy(transform = it.transform.copy(opacity = vm.setAnim(it.transform.opacity, it, v / 100))) } }, { vm.seal() }, { "%.0f%%".format(it) })
+            PillRow { for (m in BlendMode.entries) Pill(cap(m.name.lowercase()), c.blend == m, { vm.editTargets(c) { it.copy(blend = m) } }) }
+            ValueSlider("Opacity", oc.transform.opacity.at(t) * 100, 0f..100f,
+                { v -> vm.editTargets(c, "op-${c.id}") { cl -> vm.panelAnim(bt != null, cl.transform.opacity, cl, v / 100)?.let { cl.copy(transform = cl.transform.copy(opacity = it)) } ?: cl } },
+                { vm.seal() }, { "%.0f%%".format(it) }, enabled = op == null || op.shown != null)
+            op?.note("Opacity")?.let { Text(it, color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
         }
     }
 }
@@ -648,7 +677,9 @@ fun ChromaPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
                         vm.pause()
                         vm.player.captureFrame(vm.playhead.value) { bmp ->
                             if (bmp == null) Errors.toast("Frame capture isn't available yet")
-                            else vm.eyedropper.value = bmp
+                            // Arm only for the clip Pick was pressed for: if another clip got selected while the frame
+                            // was captured, the pick would key that one instead.
+                            else if ((vm.selection.value as? com.videotbd.app.editor.Selection.ClipSel)?.id == c.id) vm.eyedropper.value = bmp
                         }
                     })
                 }
@@ -667,9 +698,9 @@ fun ChromaPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
 fun VoiceFxPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
     PanelScaffold("Voice effects", close) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            Tile("None", c.audio.voiceFx.isEmpty(), { vm.editClip { it.copy(audio = it.audio.copy(voiceFx = "")) } }) { Text("—", color = Palette.Muted, fontSize = 20.sp) }
+            Tile("None", c.audio.voiceFx.isEmpty(), { vm.editTargets(c) { it.copy(audio = it.audio.copy(voiceFx = "")) } }) { Text("—", color = Palette.Muted, fontSize = 20.sp) }
             for (t in VoiceFx.types) {
-                Tile(cap(t), c.audio.voiceFx == t, { vm.editClip { it.copy(audio = it.audio.copy(voiceFx = t)) } }) {
+                Tile(cap(t), c.audio.voiceFx == t, { vm.editTargets(c) { it.copy(audio = it.audio.copy(voiceFx = t)) } }) {
                     Icon(voiceIcon(t), null, tint = if (c.audio.voiceFx == t) Palette.Accent else Palette.Text)
                 }
             }
@@ -692,17 +723,28 @@ private fun voiceIcon(t: String) = when (t) {
 
 @Composable
 fun CleanAudioPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
-    val d = c.audio.denoise
+    val targets = LocalBatchTargets.current?.clips ?: listOf(c)
+    // Strength and Enhance voice tune noise reduction where it is on, so in a batch they change only the clips that
+    // have it on and show the first of those, not the first clip: filling in Denoise() (on, 80 %) for a clip without
+    // settings would switch noise reduction on for it, and only the Reduce noise switch should do that.
+    val on = targets.filter { it.audio.denoise?.enabled == true }
+    val d = (on.firstOrNull() ?: c).audio.denoise
     val key = "dn-${c.id}"
     var comparing by remember { mutableStateOf(false) }
     var scan by remember(c.id) { mutableStateOf<com.videotbd.ai.AudioScan.Result?>(null) }
-    fun set(f: (Denoise) -> Denoise) = vm.editClip(key) { it.copy(audio = it.audio.copy(denoise = f(it.audio.denoise ?: Denoise()))) }
+    fun tune(f: (Denoise) -> Denoise) = vm.editTargets(c, key) { cl ->
+        val dn = cl.audio.denoise
+        if (dn?.enabled == true) cl.copy(audio = cl.audio.copy(denoise = f(dn))) else cl
+    }
     PanelScaffold("Clean audio", close) {
         Scroll {
-            ToggleRow("Reduce noise", d?.enabled == true, { on -> vm.editClip { it.copy(audio = it.audio.copy(denoise = (it.audio.denoise ?: Denoise()).copy(enabled = on))) } },
-                sub = "Removes hiss, hum, wind and room noise")
-            ValueSlider("Strength", (d?.strength ?: 0.8f) * 100, 0f..100f, { v -> set { it.copy(strength = v / 100, enabled = true) } }, { vm.seal() }, { "%.0f%%".format(it) }, enabled = d?.enabled == true)
-            ToggleRow("Enhance voice", d?.enhanceVoice == true, { on -> set { it.copy(enhanceVoice = on) }; vm.seal() }, sub = "Presence EQ and gentle compression", enabled = d?.enabled == true)
+            // In a batch: on when every clip has it on; a tap on a mixed selection turns it on for all of them.
+            ToggleRow("Reduce noise", on.size == targets.size, { v -> vm.editTargets(c) { it.copy(audio = it.audio.copy(denoise = (it.audio.denoise ?: Denoise()).copy(enabled = v))) } },
+                sub = if (on.isNotEmpty() && on.size < targets.size) "On for ${on.size} of ${targets.size} clips: Strength and Enhance voice change those"
+                else "Removes hiss, hum, wind and room noise")
+            ValueSlider("Strength", (d?.strength ?: 0.8f) * 100, 0f..100f, { v -> tune { it.copy(strength = v / 100) } }, { vm.seal() }, { "%.0f%%".format(it) }, enabled = on.isNotEmpty())
+            ToggleRow("Enhance voice", if (on.isEmpty()) d?.enhanceVoice == true else on.all { it.audio.denoise?.enhanceVoice == true },
+                { v -> tune { it.copy(enhanceVoice = v) }; vm.seal() }, sub = "Presence EQ and gentle compression", enabled = on.isNotEmpty())
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                 // Hold to hear the original.
                 Box(
@@ -734,12 +776,17 @@ fun CleanAudioPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit)
                         .padding(horizontal = 16.dp),
                     contentAlignment = Alignment.Center,
                 ) { Text(if (comparing) "Original" else "Hold to compare", color = if (comparing) Palette.OnAccent else Palette.Text, fontSize = 14.sp) }
-                GhostButton("Scan", icon = Icons.Default.Search, onClick = {
+                if (!LocalBatchEdit.current) GhostButton("Scan", icon = Icons.Default.Search, onClick = {
                     val m = p.mediaById(c.mediaId) ?: return@GhostButton
+                    if (lockedLane(p, c.id)) return@GhostButton
+                    val clipId = c.id
                     Jobs.run(vm, "Scanning audio", "scan", { ctx, pr -> com.videotbd.ai.AudioScan.scan(ctx, m) { pr.report(it) } }) { r ->
                         val res = r as? com.videotbd.ai.AudioScan.Result ?: return@run
                         scan = res
-                        vm.editClip { cl -> cl.copy(audio = cl.audio.copy(denoise = (cl.audio.denoise ?: Denoise()).copy(enabled = res.suggestedStrength > 0f, strength = res.suggestedStrength.coerceIn(0f, 1f).let { if (it == 0f) 0.5f else it }))) }
+                        // The scanned clip, whatever is selected or edited by the time the scan ends.
+                        vm.edit { pr ->
+                            TimelineEdit.updateClip(pr, clipId) { cl -> cl.copy(audio = cl.audio.copy(denoise = (cl.audio.denoise ?: Denoise()).copy(enabled = res.suggestedStrength > 0f, strength = res.suggestedStrength.coerceIn(0f, 1f).let { if (it == 0f) 0.5f else it }))) }
+                        }
                     }
                 })
             }
@@ -765,13 +812,17 @@ fun BeatsPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
                 color = Palette.Text, fontSize = 14.sp, modifier = Modifier.padding(16.dp),
             )
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AccentButton("Detect beats", onClick = { detectBeats(vm, c.id) { bpm = it } }, height = 44.dp)
+                AccentButton("Detect beats", onClick = { if (!lockedLane(p, c.id)) detectBeats(vm, c.id) { bpm = it } }, height = 44.dp)
                 if (c.beatsUs.isNotEmpty()) GhostButton("Clear", onClick = { vm.editClip { it.copy(beatsUs = emptyList()) } })
             }
             if (c.beatsUs.isNotEmpty()) {
                 SectionLabel("Auto-cut the main track to the beat")
                 PillRow {
                     for (n in listOf(1, 2, 4, 8)) Pill(if (n == 1) "Every beat" else "Every $n beats", false, mode = PillMode.ACTION, onClick = {
+                        if (vm.current?.main?.locked == true) {
+                            Errors.toast("The Video lane is locked")
+                            return@Pill
+                        }
                         val before = vm.current
                         vm.edit { pr -> safe("Auto-cut", pr) { com.videotbd.ai.BeatSync.autoCutToBeats(pr, c.id, n) } }
                         // The cuts move by fractions of a second: say what happened.

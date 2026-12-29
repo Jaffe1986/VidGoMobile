@@ -60,7 +60,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.videotbd.app.ui.rememberHaptics
 import com.videotbd.app.ui.theme.Palette
 import com.videotbd.core.Captions
-import com.videotbd.core.ChromaKey
 import com.videotbd.core.Clip
 import com.videotbd.core.ClipKind
 import com.videotbd.core.Keyframes
@@ -142,10 +141,13 @@ fun layerBox(p: Project, c: Clip, t: Long, vw: Float, vh: Float, measurer: TextM
     return LayerBox(tr.x.at(t) * vw, tr.y.at(t) * vh, bw * scale, bh * scale, tr.rotation.at(t))
 }
 
-/** Picture layers showing at [time], bottom first. */
+/**
+ * Picture layers showing at [time], bottom first. Hidden lanes show nothing (the Video lane included), so their
+ * clips can't be tapped, dragged or drawn on the preview.
+ */
 fun visibleLayers(p: Project, time: Long): List<Clip> {
     val out = mutableListOf<Clip>()
-    p.main.clips.firstOrNull { time >= it.startUs && time < it.endUs }?.let { out.add(it) }
+    if (!p.main.hidden) p.main.clips.firstOrNull { time >= it.startUs && time < it.endUs }?.let { out.add(it) }
     for (t in p.tracks) {
         if (t.kind == TrackKind.MAIN || t.kind == TrackKind.AUDIO || t.hidden) continue
         t.clips.firstOrNull { time >= it.startUs && time < it.endUs && it.hasPicture }?.let { out.add(it) }
@@ -153,15 +155,21 @@ fun visibleLayers(p: Project, time: Long): List<Clip> {
     return out
 }
 
+/** Whether a clip is on a hidden lane (it shows nothing on the preview). */
+private fun onHiddenLane(p: Project, id: String) = p.trackOf(id)?.hidden == true
+
 /**
  * The preview: the engine renders into a SurfaceView letterboxed to the canvas aspect. Over it, the selected
  * layer's box with handles; drag moves, pinch scales, two fingers rotate, the corner handle scales and rotates,
  * with guides snapping to the centre (haptic tick). Tapping selects a layer; tapping the selected text edits it.
+ * In multi-select mode a tap adds the layer to the selection or takes it out (outlined), and nothing is dragged.
  */
 @Composable
 fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modifier, interactive: Boolean = true, onEditText: () -> Unit) {
     val playhead by vm.playhead.collectAsState()
     val selection by vm.selection.collectAsState()
+    val multiMode by vm.multiMode.collectAsState()
+    val multiSel by vm.multi.collectAsState()
     val eyedropper by vm.eyedropper.collectAsState()
     val density = LocalDensity.current
     val measurer = rememberTextMeasurer(cacheSize = 16)
@@ -211,9 +219,7 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
                     if (!interactive) onClick(if (vm.playing.value) "Pause" else "Play") { vm.togglePlay(); true }
                     if (eyedropper != null) customActions = listOf(CustomAccessibilityAction("Pick the colour at the centre") {
                         val bmp = vm.eyedropper.value ?: return@CustomAccessibilityAction false
-                        val color = bmp.getPixel(bmp.width / 2, bmp.height / 2) or 0xFF000000.toInt()
-                        vm.editClip { c -> c.copy(chromaKey = (c.chromaKey ?: ChromaKey()).copy(color = color)) }
-                        vm.eyedropper.value = null
+                        vm.pickKeyColor(bmp.getPixel(bmp.width / 2, bmp.height / 2) or 0xFF000000.toInt())
                         true
                     })
                 }
@@ -232,19 +238,27 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
                     val p = projectState.value
                     val t = vm.playhead.value
 
-                    // Eyedropper: sample the captured frame.
+                    // Eyedropper: sample the captured frame (for the clip it was opened for, by id).
                     eyeState.value?.let { bmp ->
                         val bx = (pos0.x / vw * bmp.width).toInt().coerceIn(0, bmp.width - 1)
                         val by = (pos0.y / vh * bmp.height).toInt().coerceIn(0, bmp.height - 1)
-                        val color = bmp.getPixel(bx, by) or 0xFF000000.toInt()
-                        vm.editClip { c -> c.copy(chromaKey = (c.chromaKey ?: ChromaKey()).copy(color = color)) }
-                        vm.eyedropper.value = null
+                        vm.pickKeyColor(bmp.getPixel(bx, by) or 0xFF000000.toInt())
                         haptics.confirm()
                         return@awaitEachGesture
                     }
 
+                    // Only layers that show: none from a hidden lane.
                     val layers = visibleLayers(p, t)
                     fun boxOf(c: Clip) = layerBox(p, c, (t - c.startUs).coerceIn(0, c.durationUs), vw, vh, measurer, density)
+                    fun hitAt(pos: Offset) = layers.asReversed().firstOrNull { c -> c.kind != ClipKind.ADJUSTMENT && boxOf(c)?.contains(pos, 6.dp.toPx()) == true }
+
+                    // Multi-select: a tap picks the layer under it or takes it out (never a single selection); no drags.
+                    if (vm.multiMode.value) {
+                        if (waitUpOrSlop(down.id, viewConfiguration.touchSlop)) hitAt(pos0)?.let { vm.toggleMulti(it.id); haptics.tick() }
+                        else while (awaitPointerEvent().changes.any { it.pressed }) { /* a drag: nothing moves */ }
+                        return@awaitEachGesture
+                    }
+
                     val selId = (selState.value as? Selection.ClipSel)?.id
                     var target = layers.firstOrNull { it.id == selId }
                     val selBox = target?.let { boxOf(it) }
@@ -253,7 +267,7 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
 
                     val tap = waitUpOrSlop(down.id, viewConfiguration.touchSlop)
                     if (tap) {
-                        val hit = layers.asReversed().firstOrNull { c -> c.kind != ClipKind.ADJUSTMENT && boxOf(c)?.contains(pos0, 6.dp.toPx()) == true }
+                        val hit = hitAt(pos0)
                         when {
                             hit != null && hit.id == selId && hit.kind == ClipKind.TEXT -> onEditState.value()
                             hit != null -> vm.selectClip(hit.id)
@@ -263,7 +277,7 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
                     }
                     // Dragging an unselected layer selects it.
                     if (target == null || (!onHandle && selBox?.contains(pos0, 24.dp.toPx()) != true)) {
-                        val hit = layers.asReversed().firstOrNull { c -> c.kind != ClipKind.ADJUSTMENT && boxOf(c)?.contains(pos0, 6.dp.toPx()) == true }
+                        val hit = hitAt(pos0)
                         if (hit != null) {
                             vm.selectClip(hit.id)
                             target = hit
@@ -388,8 +402,21 @@ fun PreviewArea(vm: EditorViewModel, project: Project, modifier: Modifier = Modi
                 if (guideX) drawLine(Palette.Accent, Offset(vw / 2, 0f), Offset(vw / 2, vh), 1.dp.toPx(), pathEffect = dash)
                 if (guideY) drawLine(Palette.Accent, Offset(0f, vh / 2), Offset(vw, vh / 2), 1.dp.toPx(), pathEffect = dash)
                 if (!interactive) return@translate
+                if (multiMode) {
+                    // The picked layers showing now: an outline each (a tap adds or removes one).
+                    for (c in visibleLayers(project, playhead)) {
+                        if (c.id !in multiSel || c.kind == ClipKind.ADJUSTMENT) continue
+                        val b = layerBox(project, c, (playhead - c.startUs).coerceIn(0, c.durationUs), vw, vh, measurer, density) ?: continue
+                        rotate(b.rot, Offset(b.cx, b.cy)) {
+                            drawRect(Palette.Accent, Offset(b.cx - b.w / 2, b.cy - b.h / 2), Size(b.w, b.h), style = Stroke(2.dp.toPx()))
+                        }
+                    }
+                    return@translate
+                }
                 val sel = (selection as? Selection.ClipSel)?.let { project.clipById(it.id) } ?: return@translate
                 if (playhead < sel.startUs || playhead >= sel.endUs || !sel.hasPicture || sel.kind == ClipKind.ADJUSTMENT) return@translate
+                // A hidden lane's clip shows nothing, so it gets no box to drag either.
+                if (onHiddenLane(project, sel.id)) return@translate
                 val box = layerBox(project, sel, (playhead - sel.startUs).coerceIn(0, sel.durationUs), vw, vh, measurer, density) ?: return@translate
                 drawSelectionBox(this, box, guideR, vw, vh)
             }
@@ -416,6 +443,8 @@ private fun SelectionNode(vm: EditorViewModel, project: Project, left: Float, to
     val selection by vm.selection.collectAsState()
     val sel = (selection as? Selection.ClipSel)?.let { project.clipById(it.id) } ?: return
     if (playhead < sel.startUs || playhead >= sel.endUs || !sel.hasPicture || sel.kind == ClipKind.ADJUSTMENT) return
+    // Nothing to nudge where nothing shows: a clip on a hidden lane.
+    if (onHiddenLane(project, sel.id)) return
     val lt = (playhead - sel.startUs).coerceIn(0, sel.durationUs)
     val box = layerBox(project, sel, lt, vw, vh, measurer, density) ?: return
     val pts = listOf(box.corner(-1f, -1f), box.corner(1f, -1f), box.corner(1f, 1f), box.corner(-1f, 1f))

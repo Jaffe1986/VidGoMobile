@@ -136,4 +136,25 @@ class CoreMiscTest {
         val quiet = Transcript.speechBlocks(listOf(0L..1_000_000L), listOf(Word("um", 3_000_000, 3_000_000)))
         assertTrue(quiet.any { 3_000_000 in it.startUs..it.endUs })
     }
+
+    @Test
+    fun silencesAreOnlyCutWhereThereIsSpeechBearingSound() {
+        val v = MediaItem(id = "v", uri = "x", kind = MediaKind.VIDEO, durationUs = 10 * sec, hasAudio = true)
+        val photo = MediaItem(id = "i", uri = "y", kind = MediaKind.IMAGE)
+        val music = MediaItem(id = "m", uri = "z", name = "song.m4a", kind = MediaKind.AUDIO, durationUs = 20 * sec, hasAudio = true)
+        var p = TimelineEdit.addToMain(Project(), listOf(v, photo)) // video 0-10 s, photo 10-13 s
+        p = TimelineEdit.addOverlayMedia(p, music, 0).first        // music under everything
+        // No selection: only the video (music and the photo don't count), so a pause over the photo isn't cut.
+        assertEquals(listOf(0L..10 * sec), Transcript.speechSpans(p))
+        val silences = listOf(2 * sec..3 * sec, 11 * sec..12 * sec)
+        assertEquals(listOf(2 * sec..3 * sec), Transcript.restrict(silences, Transcript.speechSpans(p)))
+        // Extracted audio (video muted, its sound on an audio lane) still counts.
+        val (p2, aid) = TimelineEdit.detachAudio(p, p.main.clips[0].id)
+        assertEquals(listOf(0L..10 * sec), Transcript.speechSpans(p2))
+        // With a selection: only the selected clips with sound (the music, when the user picks it).
+        val musicId = p.tracks.first { it.kind == TrackKind.AUDIO }.clips[0].id
+        assertEquals(listOf(0L..20 * sec), Transcript.speechSpans(p, setOf(musicId)))
+        assertEquals(emptyList<LongRange>(), Transcript.speechSpans(p, setOf(p.main.clips[1].id))) // the photo alone
+        assertTrue(aid != null)
+    }
 }

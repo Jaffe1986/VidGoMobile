@@ -4,6 +4,38 @@ import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PictureInPicture
+import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import kotlinx.coroutines.isActive
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.derivedStateOf
@@ -56,6 +88,7 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -98,10 +131,50 @@ import kotlin.math.roundToLong
 
 private enum class RowKind { MAIN, TRACK, CAPTIONS, ADD_AUDIO }
 
-private data class Row(val kind: RowKind, val track: Track?, val top: Float, val height: Float) {
+/**
+ * A lane: its bar is drawn from [top] for [height], centred in a [slot] that is the lane's share of the column (the
+ * pitch from one lane to the next, and its label's touch target, so labels never overlap and stay level with bars).
+ */
+private data class Row(val kind: RowKind, val track: Track?, val top: Float, val height: Float, val label: String = "", val slot: Float = height) {
     val bottom get() = top + height
     val centerY get() = top + height / 2
+    val slotTop get() = centerY - slot / 2
+    val slotBottom get() = centerY + slot / 2
+    /** Stable id of the lane (label column and accessibility order). */
+    val key: String get() = when (kind) {
+        RowKind.MAIN -> "lane:main"
+        RowKind.TRACK -> "lane:" + track!!.id
+        RowKind.CAPTIONS -> "lane:captions"
+        RowKind.ADD_AUDIO -> "lane:addAudio"
+    }
 }
+
+/** Lanes under the main "Video" line, top to bottom (display only: compositing follows the tracks list). */
+private val LANE_ORDER = listOf(TrackKind.IMAGE, TrackKind.OVERLAY, TrackKind.TEXT, TrackKind.AUDIO)
+
+/** The name a lane's label shows: "Video", "Image", "Overlay", "Text", "Audio" (a second one: "Audio 2"). */
+internal fun laneName(k: TrackKind): String = when (k) {
+    TrackKind.MAIN -> "Video"
+    TrackKind.IMAGE -> "Image"
+    TrackKind.OVERLAY -> "Overlay"
+    TrackKind.TEXT -> "Text"
+    TrackKind.AUDIO -> "Audio"
+}
+
+private fun laneIcon(k: RowKind, t: TrackKind?): ImageVector = when {
+    k == RowKind.CAPTIONS -> Icons.Default.ClosedCaption
+    k == RowKind.ADD_AUDIO -> Icons.Default.MusicNote
+    else -> when (t) {
+        TrackKind.MAIN, null -> Icons.Default.Movie
+        TrackKind.IMAGE -> Icons.Default.Image
+        TrackKind.OVERLAY -> Icons.Default.PictureInPicture
+        TrackKind.TEXT -> Icons.Default.TextFields
+        TrackKind.AUDIO -> Icons.Default.MusicNote
+    }
+}
+
+/** Width of the fixed lane-label column on the left of the timeline. */
+private val LABEL_W = 68.dp
 
 private sealed interface Hit {
     data class Junction(val clipId: String) : Hit
@@ -123,6 +196,42 @@ private data class ReorderState(val from: Int, val anchorX: Float, val fingerX: 
 /** Long-press move of an overlay clip in time and between rows. */
 private data class MoveState(val clipId: String, val startUs: Long, val rowIndex: Int, val fingerY: Float)
 
+/** Long-press move of a multi-selection: its layer clips shift together by [deltaUs]. */
+private data class GroupMoveState(val ids: Set<String>, val deltaUs: Long)
+
+/**
+ * The finger during a drag that auto-scrolls at the view's edges (trim, move, reorder). An edge zone scrolls only
+ * while the finger heads for that edge or holds there: a finger that comes into a zone from further in scrolls at
+ * once (faster the deeper it goes), but a drag that STARTS inside a zone must first move on toward that edge, so
+ * dragging inward from near an edge never runs the view the wrong way. Nothing scrolls before the touch slop.
+ */
+private class EdgeFinger(private val downX: Float, private val width: Float, private val zone: Float, private val slop: Float) {
+    var x = downX
+        private set
+    private var armed = false
+    // Where each zone's push begins (none there, full at the edge): the zone's inner border or, for a drag that went
+    // down inside the zone, a slop past the down point, until the finger leaves the zone. Never more than half the way
+    // to the edge, so a drag that starts right at the edge can still reach full speed there.
+    private var leftFrom = if (downX < zone) max(downX - slop, downX / 2) else zone
+    private var rightFrom = if (downX > width - zone) min(downX + slop, (downX + width) / 2) else width - zone
+
+    fun moveTo(nx: Float) {
+        x = nx
+        // Past the touch slop, or on toward an edge the finger started too close to for a full slop.
+        if (abs(nx - downX) > slop || nx > rightFrom || nx < leftFrom) armed = true
+        if (nx >= zone) leftFrom = zone
+        if (nx <= width - zone) rightFrom = width - zone
+    }
+
+    /** How hard to scroll: -1 (full speed back) to 1 (full speed on); 0 when not pushing into a zone. */
+    fun push(): Float = when {
+        !armed -> 0f
+        x < leftFrom -> -((leftFrom - x) / max(leftFrom, 1f)).coerceAtMost(1f)
+        x > rightFrom -> ((x - rightFrom) / max(width - rightFrom, 1f)).coerceAtMost(1f)
+        else -> 0f
+    }
+}
+
 /**
  * The timeline: a fixed playhead at the centre, a thumbnail main track with transition junctions and a "+",
  * overlay rows (video / stickers / text / audio with waveforms and beats) and a captions row.
@@ -143,6 +252,8 @@ fun Timeline(
     val measurer = rememberTextMeasurer(cacheSize = 128)
     val playheadState = vm.playhead.collectAsState()
     val selection by vm.selection.collectAsState()
+    val multiOn by vm.multiMode.collectAsState()
+    val multiSel by vm.multi.collectAsState()
     val thumbVersion = vm.thumbs.version
     val waveVersion = vm.waves.version
 
@@ -150,9 +261,11 @@ fun Timeline(
     val rulerH = 24 * dp
     val mainTop = rulerH + 10 * dp
     val mainH = 56 * dp
-    val rowH = 38 * dp
-    val rowGap = 6 * dp
-    val capH = 28 * dp
+    // Each lane under the main line gets a 48 dp slot (its label's touch target, and the pitch of the lanes), with
+    // its bar drawn centred in it.
+    val laneSlot = 48 * dp
+    val rowH = 40 * dp
+    val capH = 32 * dp
     val handleW = 14 * dp
 
     // Zoom: pixels per microsecond. 1 s = 64 dp by default.
@@ -163,31 +276,83 @@ fun Timeline(
     var trim by remember { mutableStateOf<TrimState?>(null) }
     var reorder by remember { mutableStateOf<ReorderState?>(null) }
     var move by remember { mutableStateOf<MoveState?>(null) }
+    var groupMove by remember { mutableStateOf<GroupMoveState?>(null) }
+    // Auto-scroll may take the view past the project's end (to drop a clip later): the playhead stops at the
+    // end and this is the rest. Zero outside a drag.
+    var overUs by remember { mutableLongStateOf(0L) }
     var snapLineUs by remember { mutableStateOf<Long?>(null) }
     var flingJob by remember { mutableStateOf<Job?>(null) }
 
+    var viewHeight by remember { mutableFloatStateOf(0f) }
+    var viewWidth by remember { mutableFloatStateOf(0f) }
     val projectState = rememberUpdatedState(project)
     val selState = rememberUpdatedState(selection)
 
     fun rows(p: Project): List<Row> {
-        val out = mutableListOf(Row(RowKind.MAIN, p.main, mainTop, mainH))
-        var y = mainTop + mainH + 10 * dp - vScroll
-        val order = listOf(TrackKind.OVERLAY, TrackKind.TEXT, TrackKind.AUDIO)
-        for (k in order) for (t in p.tracks.filter { it.kind == k }) {
-            out.add(Row(RowKind.TRACK, t, y, rowH)); y += rowH + rowGap
+        val out = mutableListOf(Row(RowKind.MAIN, p.main, mainTop, mainH, laneName(TrackKind.MAIN)))
+        // The first slot starts so that the first bar sits 10 dp under the main line.
+        var y = mainTop + mainH + 10 * dp - (laneSlot - rowH) / 2 - vScroll
+        fun lane(kind: RowKind, t: Track?, h: Float, label: String) {
+            out.add(Row(kind, t, y + (laneSlot - h) / 2, h, label, laneSlot)); y += laneSlot
         }
-        if (p.tracks.none { it.kind == TrackKind.AUDIO }) {
-            out.add(Row(RowKind.ADD_AUDIO, null, y, rowH)); y += rowH + rowGap
-        }
-        if (p.captions.isNotEmpty()) {
-            out.add(Row(RowKind.CAPTIONS, null, y, capH)); y += capH + rowGap
-        }
+        for (k in LANE_ORDER) for ((i, t) in p.tracks.filter { it.kind == k }.withIndex()) lane(RowKind.TRACK, t, rowH, laneName(k) + if (i > 0) " ${i + 1}" else "")
+        if (p.tracks.none { it.kind == TrackKind.AUDIO }) lane(RowKind.ADD_AUDIO, null, rowH, laneName(TrackKind.AUDIO))
+        if (p.captions.isNotEmpty()) lane(RowKind.CAPTIONS, null, capH, "Captions")
         return out
+    }
+
+    /**
+     * The time at the view's centre line: the playhead, plus any auto-scroll past the end. Gestures read the flow
+     * itself: [playheadState] only catches up when its collector next runs, so right after a seek (an auto-scroll
+     * step, then the dragged clip following the finger in the same frame) it would still give the old time.
+     */
+    fun viewRef(): Long = vm.playhead.value + overUs
+
+    // ---- auto-scroll at the edges while dragging -----------------------------------------------------
+    // A fixed SCREEN speed (deeper into the edge zone = faster, up to 1500 dp/s), so the speed through TIME is
+    // that over the zoom: zoomed out travels through time much faster than zoomed in.
+    val edgeZone = 56 * dp
+    val maxEdgeSpeed = 1500 * dp
+
+    /** Scrolls every frame while the finger pushes into an edge zone; [scrollBy] (px) says whether the view moved. */
+    fun autoScroll(finger: EdgeFinger, scrollBy: (Float) -> Boolean): Job = scope.launch {
+        var last = 0L
+        var scrolling = false
+        while (isActive) {
+            val now = withFrameNanos { it }
+            val dt = if (last == 0L) 0f else ((now - last) / 1e9f).coerceAtMost(0.05f)
+            last = now
+            val v = finger.push() * maxEdgeSpeed
+            val moved = v != 0f && dt > 0f && scrollBy(v * dt)
+            if (moved && !scrolling) haptics.tick()
+            scrolling = moved
+        }
+    }
+
+    /** How far past the end the view may scroll while dragging (so a clip can be dropped later than the end). */
+    fun timeLimit(p: Project): Long = p.durationUs + max(10_000_000L, (viewWidth / 2 / pxPerUs).toLong())
+
+    /** Scrolls the view through time by [px]: seeks the playhead, then goes past the end into [overUs]. */
+    fun scrollTime(px: Float): Boolean {
+        val p = vm.current ?: return false
+        val cur = viewRef()
+        val nr = (cur + (px / pxPerUs).toLong()).coerceIn(0L, max(timeLimit(p), cur))
+        if (nr == cur) return false
+        val d = p.durationUs
+        if (nr <= d) { overUs = 0L; vm.seek(nr, false) } else { vm.seek(d, false); overUs = nr - d }
+        return true
+    }
+
+    /** After a drag: settle the view (exact frame), keeping a spot past the old end if the project grew. */
+    fun settleScroll() {
+        val target = viewRef()
+        overUs = 0L
+        vm.seek(target, true)
     }
 
     fun contentHeight(p: Project): Float {
         val r = rows(p)
-        return (r.last().bottom + vScroll) - (mainTop + mainH + 10 * dp)
+        return (r.last().slotBottom + vScroll) - (mainTop + mainH + 10 * dp)
     }
 
     /** Visual span of a main clip: transitions are shown as the midpoint junction. */
@@ -208,7 +373,7 @@ fun Timeline(
 
     fun hitTest(pos: Offset, width: Float): Hit {
         val p = projectState.value
-        val ref = playheadState.value
+        val ref = viewRef()
         val cx = width / 2
         val rs = rows(p)
         val sel = (selState.value as? Selection.ClipSel)?.let { p.clipById(it.id) }
@@ -229,7 +394,9 @@ fun Timeline(
         }
         for (row in rs) {
             if (row.kind != RowKind.MAIN && pos.y < mainTop + mainH + 4 * dp) continue
-            if (pos.y !in row.top - 3 * dp..row.bottom + 3 * dp) continue
+            // A lane takes touches across its whole slot (as its label does); the main line a little past its bar.
+            val inRow = if (row.kind == RowKind.MAIN) pos.y in row.top - 3 * dp..row.bottom + 3 * dp else pos.y in row.slotTop..row.slotBottom
+            if (!inRow) continue
             when (row.kind) {
                 RowKind.MAIN -> {
                     val clips = p.main.clips
@@ -260,7 +427,6 @@ fun Timeline(
     }
 
     // Bring a newly selected clip's row into view (e.g. a clip just added below the visible rows).
-    var viewHeight by remember { mutableFloatStateOf(0f) }
     androidx.compose.runtime.LaunchedEffect(selection, project.tracks.size) {
         val id = (selection as? Selection.ClipSel)?.id ?: return@LaunchedEffect
         if (viewHeight <= 0f) return@LaunchedEffect
@@ -273,8 +439,8 @@ fun Timeline(
         }
     }
 
-    var viewWidth by remember { mutableFloatStateOf(0f) }
-    Box(
+    val laneIdx = laneA11yIndex(rows(project), project)
+    Row(
         modifier.clipToBounds().semantics {
             isTraversalGroup = true
             // Scrolling the timeline seeks (as dragging it does), so TalkBack can reach clips off screen.
@@ -287,16 +453,60 @@ fun Timeline(
                 maxValue = { max(0f, contentHeight(projectState.value) - (viewHeight - mainTop - mainH - 10 * dp)) },
             )
             scrollBy { x, y ->
-                if (x != 0f) { vm.pause(); vm.seek(playheadState.value + (x / pxPerUs).toLong(), true) }
+                if (x != 0f) { vm.pause(); vm.seek(vm.playhead.value + (x / pxPerUs).toLong(), true) }
                 if (y != 0f) vScroll = (vScroll + y).coerceIn(0f, max(0f, contentHeight(projectState.value) - (viewHeight - mainTop - mainH - 10 * dp)))
                 true
             }
         },
     ) {
+        // ---- lane labels: a fixed column, scrolling vertically with the lanes (never horizontally) ----------
+        Box(
+            Modifier.width(LABEL_W).fillMaxHeight().background(Palette.Bg1)
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures { ch, dy ->
+                        ch.consume()
+                        val maxV = max(0f, contentHeight(projectState.value) - (viewHeight - mainTop - mainH - 10 * dp))
+                        vScroll = (vScroll - dy).coerceIn(0f, maxV)
+                    }
+                },
+        ) {
+            val rsL = rows(project)
+            val areaTopPx = mainTop + mainH + 4 * dp
+            val areaTop = with(density) { areaTopPx.toDp() }
+            val mainRow = rsL.first()
+            // Each label fills its lane's slot: at least 48 dp tall, level with the bar, touching its neighbours.
+            LaneLabel(vm, project, mainRow, laneIdx[mainRow.key] ?: 0, onAddAudio,
+                Modifier.offset { IntOffset(0, mainRow.slotTop.roundToInt()) }.height(with(density) { mainRow.slot.toDp() }))
+            // Lanes below the main line scroll, clipped under it (as the canvas does).
+            Box(Modifier.fillMaxSize().padding(top = areaTop).clipToBounds()) {
+                for (row in rsL) {
+                    if (row.kind == RowKind.MAIN) continue
+                    key(row.key) {
+                        LaneLabel(vm, project, row, laneIdx[row.key] ?: 0, onAddAudio,
+                            Modifier.offset { IntOffset(0, (row.slotTop - areaTopPx).roundToInt()) }.height(with(density) { row.slot.toDp() }))
+                    }
+                }
+            }
+            Box(Modifier.align(Alignment.TopEnd).width(1.dp).fillMaxHeight().background(Palette.Border))
+        }
+        Box(Modifier.weight(1f).fillMaxHeight().clipToBounds()) {
         Canvas(
             Modifier
                 .fillMaxSize()
                 .onSizeChanged { viewHeight = it.height.toFloat(); viewWidth = it.width.toFloat() }
+                // A mouse wheel (DeX, a Bluetooth mouse) zooms; a sideways wheel or trackpad swipe scrolls through time.
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            if (e.type != PointerEventType.Scroll) continue
+                            val d = e.changes.fold(Offset.Zero) { acc, c -> acc + c.scrollDelta }
+                            if (d.y != 0f) pxPerUs = (pxPerUs * 1.25f.pow(-d.y)).coerceIn(minPxPerUs, maxPxPerUs)
+                            if (d.x != 0f) { vm.pause(); vm.seek(vm.playhead.value + (d.x * 48 * dp / pxPerUs).toLong(), true) }
+                            e.changes.forEach { it.consume() }
+                        }
+                    }
+                }
                 .pointerInput(Unit) {
                     val touchSlop = viewConfiguration.touchSlop
                     val longPress = viewConfiguration.longPressTimeoutMillis
@@ -310,22 +520,38 @@ fun Timeline(
                         // ---- trimming --------------------------------------------------------------------
                         if (hit is Hit.Trim) {
                             down.consume()
-                            vm.pause()
                             val base = p0
                             val c0 = base.clipById(hit.clipId) ?: return@awaitEachGesture
+                            if (base.trackOf(c0.id)?.locked == true) {
+                                // A locked lane's clips can't be trimmed: say so once the finger drags (a tap stays quiet).
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!ch.pressed) break
+                                    ch.consume()
+                                    if (abs(ch.position.x - down.position.x) > touchSlop) { Errors.toast("This lane is locked"); break }
+                                }
+                                return@awaitEachGesture
+                            }
+                            vm.pause()
                             val isMain = base.trackOf(c0.id)?.kind == TrackKind.MAIN
-                            val ref = playheadState.value
-                            val targets = Snap.targets(base, ref, c0.id)
+                            val ref0 = viewRef()
+                            // The view's time, moved by auto-scroll. A main-track start trim draws the view still (offset by
+                            // what was trimmed, see TrimState), so there ref only drives the trim.
+                            var ref = ref0
+                            val targets = Snap.targets(base, ref0, c0.id)
                             var lastSnap: Long? = null
                             var applied = 0L
+                            val finger = EdgeFinger(down.position.x, w, edgeZone, touchSlop)
                             trim = TrimState(c0.id, hit.start, ref, 0f, isMain)
                             haptics.tick()
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!ch.pressed) break
-                                ch.consume()
-                                var d = ((ch.position.x - down.position.x) / pxPerUs).toLong()
+                            fun fingerUs() = ((finger.x - down.position.x) / pxPerUs).toLong()
+                            fun trimmed(d: Long) = if (hit.start) TimelineEdit.trimStart(base, c0.id, d) else TimelineEdit.trimEnd(base, c0.id, d)
+                            // How far the edge really moved: the core stops it at the source's end, the minimum length, a neighbour.
+                            fun movedBy(now: Clip) = if (hit.start) c0.durationUs - now.durationUs else now.durationUs - c0.durationUs
+                            // The edge follows the time under the finger, auto-scroll included.
+                            fun apply() {
+                                var d = fingerUs() + (ref - ref0)
                                 val edge = if (hit.start) c0.startUs + d else c0.endUs + d
                                 val tol = (10 * dp / pxPerUs).toLong()
                                 val s = Snap.snap(edge, targets, tol)
@@ -336,18 +562,48 @@ fun Timeline(
                                 }
                                 snapLineUs = s
                                 val dd = d
-                                vm.edit("trim-${c0.id}") { if (hit.start) TimelineEdit.trimStart(base, c0.id, dd) else TimelineEdit.trimEnd(base, c0.id, dd) }
-                                val now = vm.current?.clipById(c0.id) ?: break
-                                applied = if (hit.start) c0.durationUs - now.durationUs else now.durationUs - c0.durationUs
+                                vm.edit("trim-${c0.id}") { trimmed(dd) }
+                                val now = vm.current?.clipById(c0.id) ?: return
+                                applied = movedBy(now)
                                 trim = TrimState(c0.id, hit.start, ref, if (hit.start && isMain) applied * pxPerUs else 0f, isMain)
                                 // Show the edge frame.
                                 val previewAt = if (hit.start) now.startUs else (now.endUs - 30_000).coerceAtLeast(now.startUs)
                                 vm.player.seekTo(previewAt, false)
                             }
+                            val auto = autoScroll(finger) { px ->
+                                val from = ref
+                                var to = from + (px / pxPerUs).toLong()
+                                // Where the view shows ref, it stays within the drag's limits (0 to a little past the end).
+                                if (!(hit.start && isMain)) to = to.coerceIn(0L, max(timeLimit(vm.current ?: base), from))
+                                if (to == from) return@autoScroll false
+                                val ask = fingerUs() + (to - ref0)
+                                val can = trimmed(ask).clipById(c0.id)?.let { movedBy(it) } ?: ask
+                                if (can == ask) { ref = to; apply(); return@autoScroll true }
+                                // The edge reaches its limit (the source runs out, the minimum length, a neighbour): go only as
+                                // far as it can follow, so it stays under the finger, and stop there instead of running on
+                                // without it. That isn't scrolling (no tick when a jitter lets it catch up a pixel).
+                                val fit = ref0 + can - fingerUs()
+                                val stop = if (to > from) fit.coerceIn(from, to) else fit.coerceIn(to, from)
+                                if (stop != from) { ref = stop; apply() }
+                                false
+                            }
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!ch.pressed) break
+                                    ch.consume()
+                                    finger.moveTo(ch.position.x)
+                                    apply()
+                                }
+                            } finally {
+                                auto.cancel()
+                            }
                             vm.seal()
                             snapLineUs = null
                             trim = null
                             val endRef = if (hit.start && isMain) ref - applied else ref
+                            overUs = 0L
                             vm.seek(endRef, true)
                             return@awaitEachGesture
                         }
@@ -369,53 +625,140 @@ fun Timeline(
                             }
                             true
                         }
+                        val multiNow = vm.multiMode.value
                         if (decided == null) {
                             // Long press.
                             when {
                                 hit is Hit.ClipHit && hit.row.kind == RowKind.MAIN && p0.main.clips.size > 1 -> {
                                     haptics.long()
+                                    // A locked Video lane keeps its order (as a locked layer lane refuses a group move).
+                                    if (p0.main.locked) { Errors.toast("This lane is locked"); return@awaitEachGesture }
                                     vm.pause()
                                     val from = p0.main.clips.indexOfFirst { it.id == hit.clipId }
                                     val s = mainH + 6 * dp
+                                    val n = p0.main.clips.size
                                     val anchor = down.position.x - from * s - mainH / 2
+                                    // The squares scroll (auto-scroll at the edges) within these limits.
+                                    val lo = min(anchor, w / 2 - n * s)
+                                    val hi = max(anchor, w / 2)
+                                    val finger = EdgeFinger(down.position.x, w, edgeZone, touchSlop)
+                                    var scrolled = false
                                     reorder = ReorderState(from, anchor, down.position.x, from)
-                                    vm.selectClip(hit.clipId)
-                                    while (true) {
-                                        val ev = awaitPointerEvent()
-                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!ch.pressed) break
-                                        ch.consume()
-                                        val r = reorder ?: break
-                                        val n = p0.main.clips.size
-                                        val t = ((ch.position.x - mainH / 2 - r.anchorX) / s).roundToInt().coerceIn(0, n - 1)
+                                    if (!multiNow) vm.selectClip(hit.clipId)
+                                    fun upd() {
+                                        val r = reorder ?: return
+                                        val t = ((finger.x - mainH / 2 - r.anchorX) / s).roundToInt().coerceIn(0, n - 1)
                                         if (t != r.target) haptics.tick()
-                                        reorder = r.copy(fingerX = ch.position.x, target = t)
+                                        reorder = r.copy(fingerX = finger.x, target = t)
+                                    }
+                                    val auto = autoScroll(finger) { px ->
+                                        val r = reorder
+                                        val na = r?.let { (it.anchorX - px).coerceIn(lo, hi) }
+                                        if (r == null || na == r.anchorX) false else { reorder = r.copy(anchorX = na!!); scrolled = true; upd(); true }
+                                    }
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!ch.pressed) break
+                                            ch.consume()
+                                            finger.moveTo(ch.position.x)
+                                            upd()
+                                        }
+                                    } finally {
+                                        auto.cancel()
                                     }
                                     val r = reorder
                                     reorder = null
                                     if (r != null && r.target != r.from) {
                                         vm.edit { TimelineEdit.reorderMain(it, r.from, r.target) }
                                         haptics.confirm()
+                                        // After scrolling the strip, bring the moved clip into view.
+                                        if (scrolled) vm.current?.main?.clips?.getOrNull(r.target)?.let { vm.seek(it.startUs, true) }
                                     }
+                                    return@awaitEachGesture
+                                }
+                                hit is Hit.ClipHit && hit.row.kind == RowKind.TRACK && multiNow -> {
+                                    // Group move: every selected layer clip shifts together, keeping its spacing.
+                                    haptics.long()
+                                    // Held on a locked lane: refuse before touching the selection.
+                                    if (p0.trackOf(hit.clipId)?.locked == true) { Errors.toast("This lane is locked"); return@awaitEachGesture }
+                                    vm.pause()
+                                    if (hit.clipId !in vm.multi.value) vm.toggleMulti(hit.clipId)
+                                    val ids = vm.multi.value
+                                    val c = p0.clipById(hit.clipId) ?: return@awaitEachGesture
+                                    // Clips on locked lanes stay put (the core skips them too).
+                                    val layerTracks = p0.tracks.filter { it.kind != TrackKind.MAIN && !it.locked }
+                                    val movers = layerTracks.flatMap { t -> t.clips.filter { it.id in ids } }
+                                    if (movers.none { it.id == c.id }) return@awaitEachGesture
+                                    val moverIds = movers.mapTo(HashSet()) { it.id }
+                                    val minStart = movers.minOf { it.startUs }
+                                    val ref0 = viewRef()
+                                    // Snap to everything but the clips moving along.
+                                    val still = p0.copy(tracks = p0.tracks.map { t -> if (t.kind == TrackKind.MAIN) t else t.copy(clips = t.clips.filter { it.id == c.id || it.id !in moverIds }) })
+                                    val targets = Snap.targets(still, ref0, c.id)
+                                    var lastSnap: Long? = null
+                                    val finger = EdgeFinger(down.position.x, w, edgeZone, touchSlop)
+                                    groupMove = GroupMoveState(moverIds, 0L)
+                                    // The group follows the time under the finger, auto-scroll included.
+                                    fun upd() {
+                                        var delta = max(((finger.x - down.position.x) / pxPerUs).toLong() + (viewRef() - ref0), -minStart)
+                                        val tol = (10 * dp / pxPerUs).toLong()
+                                        val st = c.startUs + delta
+                                        val sS = Snap.snap(st, targets, tol)
+                                        val sE = Snap.snap(st + c.durationUs, targets, tol)
+                                        val snapped = when {
+                                            sS != null && (sE == null || abs(sS - st) <= abs(sE - st - c.durationUs)) -> { delta = sS - c.startUs; sS }
+                                            sE != null -> { delta = sE - c.durationUs - c.startUs; sE }
+                                            else -> null
+                                        }
+                                        if (snapped != lastSnap) { if (snapped != null) haptics.tick(); lastSnap = snapped }
+                                        snapLineUs = snapped
+                                        groupMove = GroupMoveState(moverIds, max(delta, -minStart))
+                                    }
+                                    val auto = autoScroll(finger) { px -> scrollTime(px).also { if (it) upd() } }
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!ch.pressed) break
+                                            ch.consume()
+                                            finger.moveTo(ch.position.x)
+                                            upd()
+                                        }
+                                    } finally {
+                                        auto.cancel()
+                                    }
+                                    val g = groupMove
+                                    groupMove = null
+                                    snapLineUs = null
+                                    if (g != null && g.deltaUs != 0L) {
+                                        vm.shiftMulti(g.deltaUs)
+                                        haptics.confirm()
+                                        if (ids.any { id -> p0.main.clips.any { it.id == id } }) Errors.toast("Main-line clips keep their order: only the layers moved")
+                                    }
+                                    settleScroll()
                                     return@awaitEachGesture
                                 }
                                 hit is Hit.ClipHit && hit.row.kind == RowKind.TRACK -> {
                                     haptics.long()
+                                    // A locked lane's clips stay put (the group move refuses the same way).
+                                    if (p0.trackOf(hit.clipId)?.locked == true) { Errors.toast("This lane is locked"); return@awaitEachGesture }
                                     vm.pause()
                                     val c = p0.clipById(hit.clipId) ?: return@awaitEachGesture
                                     vm.selectClip(c.id)
-                                    val ref = playheadState.value
+                                    val ref0 = viewRef()
                                     val rs = rows(p0)
-                                    val trackRows = rs.withIndex().filter { it.value.kind == RowKind.TRACK && it.value.track!!.kind == hit.row.track!!.kind }
-                                    val targets = Snap.targets(p0, ref, c.id)
+                                    // Lanes it can go to: its kind's, except locked ones (never highlighted as a drop target).
+                                    val trackRows = rs.withIndex().filter { (_, r) -> r.kind == RowKind.TRACK && r.track?.kind == hit.row.track?.kind && r.track?.locked == false }
+                                    val targets = Snap.targets(p0, ref0, c.id)
                                     var lastSnap: Long? = null
+                                    val finger = EdgeFinger(down.position.x, w, edgeZone, touchSlop)
+                                    var fingerY = down.position.y
                                     move = MoveState(c.id, c.startUs, rs.indexOf(hit.row), down.position.y)
-                                    while (true) {
-                                        val ev = awaitPointerEvent()
-                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!ch.pressed) break
-                                        ch.consume()
-                                        var start = (c.startUs + (ch.position.x - down.position.x) / pxPerUs).toLong().coerceAtLeast(0)
+                                    // The clip's start follows the time under the finger, auto-scroll included.
+                                    fun upd() {
+                                        var start = (c.startUs + (finger.x - down.position.x) / pxPerUs + (viewRef() - ref0)).toLong().coerceAtLeast(0)
                                         val tol = (10 * dp / pxPerUs).toLong()
                                         val sS = Snap.snap(start, targets, tol)
                                         val sE = Snap.snap(start + c.durationUs, targets, tol)
@@ -426,10 +769,24 @@ fun Timeline(
                                         }
                                         if (snapped != lastSnap) { if (snapped != null) haptics.tick(); lastSnap = snapped }
                                         snapLineUs = snapped
-                                        val near = trackRows.minByOrNull { abs(it.value.centerY - ch.position.y) }
+                                        val near = trackRows.minByOrNull { abs(it.value.centerY - fingerY) }
                                         val ri = near?.index ?: rs.indexOf(hit.row)
                                         if (ri != move?.rowIndex) haptics.tick()
-                                        move = MoveState(c.id, start.coerceAtLeast(0), ri, ch.position.y)
+                                        move = MoveState(c.id, start.coerceAtLeast(0), ri, fingerY)
+                                    }
+                                    val auto = autoScroll(finger) { px -> scrollTime(px).also { if (it) upd() } }
+                                    try {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!ch.pressed) break
+                                            ch.consume()
+                                            finger.moveTo(ch.position.x)
+                                            fingerY = ch.position.y
+                                            upd()
+                                        }
+                                    } finally {
+                                        auto.cancel()
                                     }
                                     val m = move
                                     move = null
@@ -438,6 +795,7 @@ fun Timeline(
                                         val trackId = rs.getOrNull(m.rowIndex)?.track?.id
                                         vm.edit { TimelineEdit.moveOverlay(it, m.clipId, m.startUs, trackId).first }
                                     }
+                                    settleScroll()
                                     return@awaitEachGesture
                                 }
                                 else -> mode = 2 // treat as a drag/scroll
@@ -447,20 +805,27 @@ fun Timeline(
                         if (mode == 1) {
                             when (hit) {
                                 is Hit.Junction -> { vm.selectClip(null); vm.openPanel(Panel.Transition(hit.clipId)) }
-                                Hit.Plus -> onAddMain()
+                                // A locked Video lane takes no new clips: say so before the picker opens.
+                                Hit.Plus -> if (projectState.value.main.locked) Errors.toast("This lane is locked") else onAddMain()
                                 Hit.AddAudio -> onAddAudio()
                                 is Hit.KeyDiamond -> { vm.pause(); vm.seek(hit.timeUs, true); haptics.tick() }
-                                is Hit.ClipHit -> {
+                                is Hit.ClipHit -> if (multiNow) {
+                                    // Multi-select: a tap adds the clip or takes it out.
+                                    vm.toggleMulti(hit.clipId)
+                                    haptics.tick()
+                                } else {
                                     val cur = (selState.value as? Selection.ClipSel)?.id
                                     vm.selectClip(if (cur == hit.clipId) null else hit.clipId)
                                 }
-                                is Hit.CaptionHit -> {
+                                is Hit.CaptionHit -> if (multiNow) {
+                                    Errors.toast("Captions are edited in Captions, not in a multi-selection")
+                                } else {
                                     val cur = (selState.value as? Selection.CaptionSel)?.id
                                     vm.select(if (cur == hit.id) Selection.None else Selection.CaptionSel(hit.id))
                                     val cap = projectState.value.captions.firstOrNull { it.id == hit.id }
                                     if (cap != null && cur != hit.id) { vm.pause(); vm.seek(cap.startUs, true) }
                                 }
-                                else -> vm.selectClip(null)
+                                else -> if (!multiNow) vm.selectClip(null)
                             }
                             return@awaitEachGesture
                         }
@@ -475,7 +840,7 @@ fun Timeline(
                             val d = prev - down.position
                             axis = if (abs(d.x) >= abs(d.y) || down.position.y < mainTop + mainH) 1 else 2
                             // Apply what moved past the slop.
-                            if (axis == 1) vm.seek(playheadState.value - ((d.x) / pxPerUs).toLong(), false)
+                            if (axis == 1) vm.seek(vm.playhead.value - ((d.x) / pxPerUs).toLong(), false)
                             else vScroll = (vScroll - d.y).coerceIn(0f, max(0f, contentHeight(projectState.value) - (size.height - mainTop - mainH - 10 * dp)))
                         }
                         while (true) {
@@ -507,7 +872,8 @@ fun Timeline(
                             prev = ch.position
                             ch.consume()
                             if (axis == 1) {
-                                vm.seek(playheadState.value - (delta.x / pxPerUs).toLong(), false)
+                                // The flow, not playheadState: two moves between frames must both count.
+                                vm.seek(vm.playhead.value - (delta.x / pxPerUs).toLong(), false)
                             } else {
                                 val maxV = max(0f, contentHeight(projectState.value) - (size.height - mainTop - mainH - 10 * dp))
                                 vScroll = (vScroll - delta.y).coerceIn(0f, maxV)
@@ -521,12 +887,12 @@ fun Timeline(
                                     AnimationState(0f, -v).animateDecay(exponentialDecay(frictionMultiplier = 1.2f)) {
                                         val dv = value - last
                                         last = value
-                                        vm.seek(playheadState.value + (dv / pxPerUs).toLong(), false)
+                                        vm.seek(vm.playhead.value + (dv / pxPerUs).toLong(), false)
                                     }
-                                    vm.seek(playheadState.value, true)
+                                    vm.seek(vm.playhead.value, true)
                                 }
-                            } else vm.seek(playheadState.value, true)
-                        } else vm.seek(playheadState.value, true)
+                            } else vm.seek(vm.playhead.value, true)
+                        } else vm.seek(vm.playhead.value, true)
                     }
                 },
         ) {
@@ -537,14 +903,18 @@ fun Timeline(
             val w = size.width
             val cx = w / 2
             val tr = trim
-            val ref = tr?.refUs ?: playheadState.value
+            val ref = tr?.refUs ?: (playheadState.value + overUs)
             val offset = tr?.offsetPx ?: 0f
             fun xOf(t: Long) = cx + (t - ref) * pxPerUs + offset
-            val tLeft = ref - (cx / pxPerUs).toLong() - 1_000_000
-            val tRight = ref + (cx / pxPerUs).toLong() + 1_000_000
+            // The time span on screen, with a second to spare: a main-track start trim's offset shifts it (by however
+            // much has been trimmed, which auto-scroll can make tens of seconds).
+            val shown = ref - (offset / pxPerUs).toLong()
+            val tLeft = shown - (cx / pxPerUs).toLong() - 1_000_000
+            val tRight = shown + (cx / pxPerUs).toLong() + 1_000_000
             val selId = (selection as? Selection.ClipSel)?.id
             val selCap = (selection as? Selection.CaptionSel)?.id
             val rs = rows(p)
+            val gm = groupMove
 
             drawRuler(this, ref, pxPerUs, cx, rulerH, offset, measurer, p.durationUs)
 
@@ -554,11 +924,18 @@ fun Timeline(
                     if (row.kind == RowKind.MAIN) continue
                     if (row.bottom < mainTop + mainH || row.top > size.height) continue
                     when (row.kind) {
-                        RowKind.TRACK -> for (c in row.track!!.clips) {
-                            if (c.endUs < tLeft || c.startUs > tRight) continue
-                            if (move?.clipId == c.id) continue
-                            val r = Rect(xOf(c.startUs), row.top, xOf(c.endUs), row.bottom)
-                            drawOverlayClip(this, vm, p, c, r, measurer, c.id == selId, pxPerUs, ref, cx)
+                        RowKind.TRACK -> {
+                            for (c in row.track!!.clips) {
+                                if (move?.clipId == c.id) continue
+                                // A group move draws its clips where they are going.
+                                val d = if (gm != null && c.id in gm.ids) gm.deltaUs else 0L
+                                if (c.endUs + d < tLeft || c.startUs + d > tRight) continue
+                                val r = Rect(xOf(c.startUs + d), row.top, xOf(c.endUs + d), row.bottom)
+                                drawOverlayClip(this, vm, p, c, r, measurer, c.id == selId, pxPerUs, ref, cx, alpha = if (d != 0L) 0.85f else 1f)
+                                if (multiOn) drawMultiMark(this, r, c.id in multiSel, dp)
+                            }
+                            // A hidden or locked lane is dimmed.
+                            if (row.track.hidden || row.track.locked) drawRect(Palette.Bg0.copy(alpha = 0.45f), Offset(0f, row.top), Size(w, row.height))
                         }
                         RowKind.CAPTIONS -> for (c in p.captions) {
                             if (c.endUs < tLeft || c.startUs > tRight) continue
@@ -601,7 +978,9 @@ fun Timeline(
                     if (e < tLeft || s > tRight) continue
                     val r = Rect(xOf(s) + 1 * dp, mainRow.top, xOf(e) - 1 * dp, mainRow.bottom)
                     drawMainClip(this, vm, p, c, r, mainH, pxPerUs, measurer)
+                    if (multiOn) drawMultiMark(this, r, c.id in multiSel, dp)
                 }
+                if (p.main.hidden || p.main.locked) drawRect(Palette.Bg0.copy(alpha = 0.45f), Offset(0f, mainRow.top), Size(w, mainRow.height))
                 // Junctions.
                 for (i in 1 until main.size) {
                     val jx = xOf(mainVis(p, i).first)
@@ -681,7 +1060,7 @@ fun Timeline(
                 val h = viewHeight
                 val out = HashMap<String, IntRect>()
                 if (w <= 0f || h <= 0f) return@derivedStateOf out
-                val ref = playheadState.value
+                val ref = playheadState.value + overUs
                 val cx = w / 2
                 fun xOf(t: Long) = cx + (t - ref) * pxPerUs
                 // Rows under the main track scroll and are clipped below it.
@@ -740,7 +1119,14 @@ fun Timeline(
             }
 
         fun act(name: String, f: () -> Boolean) = CustomAccessibilityAction(name, f)
+        // Actions on a clip whose lane is locked are refused out loud (TalkBack reads the toast), as gestures are.
+        fun lockedLane(id: String): Boolean {
+            val locked = vm.current?.trackOf(id)?.locked == true
+            if (locked) Errors.toast("This lane is locked")
+            return locked
+        }
         fun trimBy(id: String, start: Boolean, d: Long): Boolean {
+            if (lockedLane(id)) return false
             val before = vm.current?.clipById(id) ?: return false
             vm.pause()
             vm.edit { if (start) TimelineEdit.trimStart(it, id, d) else TimelineEdit.trimEnd(it, id, d) }
@@ -748,15 +1134,58 @@ fun Timeline(
             if (!ok) Errors.toast("Can't trim further")
             return ok
         }
+        fun splitAt(id: String): Boolean {
+            if (lockedLane(id)) return false
+            vm.selectClip(id)
+            vm.splitSelected()
+            return true
+        }
+        fun delete(id: String): Boolean {
+            if (lockedLane(id)) return false
+            vm.selectClip(id)
+            vm.deleteSelected()
+            val gone = vm.current?.clipById(id) == null
+            if (gone) Errors.toast("Clip deleted")
+            return gone
+        }
+        // Main line: Move earlier / later.
+        fun moveMain(from: Int, to: Int): Boolean {
+            val p0 = vm.current ?: return false
+            if (p0.main.locked) { Errors.toast("This lane is locked"); return false }
+            vm.edit { pr -> TimelineEdit.reorderMain(pr, from, to) }
+            return vm.current !== p0
+        }
+        // A layer clip on its own.
+        fun moveTo(id: String, start: Long): Boolean {
+            if (lockedLane(id)) return false
+            val cur = vm.current?.clipById(id) ?: return false
+            vm.edit { pr -> TimelineEdit.moveOverlay(pr, id, start.coerceAtLeast(0)).first }
+            return vm.current?.clipById(id)?.startUs != cur.startUs
+        }
+        // The group move for TalkBack (others hold and drag one clip): the multi-selection's layer clips shift
+        // together by [delta] (given their earliest start), keeping their spacing, in one undo step. Clips on locked
+        // lanes stay put, and main-line clips keep their order, as in the drag.
+        fun moveGroup(id: String, delta: (earliestUs: Long) -> Long): Boolean {
+            if (lockedLane(id)) return false
+            val p0 = vm.current ?: return false
+            val ids = vm.multi.value
+            val movers = p0.tracks.filter { it.kind != TrackKind.MAIN && !it.locked }.flatMap { t -> t.clips.filter { it.id in ids } }
+            if (movers.isEmpty()) return false
+            vm.shiftMulti(delta(movers.minOf { it.startUs }))
+            if (vm.current === p0) return false
+            if (ids.any { sid -> p0.main.clips.any { it.id == sid } }) Errors.toast("Main-line clips keep their order: only the layers moved")
+            return true
+        }
 
         val p = project
         val selId = (selection as? Selection.ClipSel)?.id
         val selCapId = (selection as? Selection.CaptionSel)?.id
-        var order = 0
+        // Traversal: each lane's label (a heading, in the label column) then its items, lane by lane.
+        var order = (laneIdx["lane:main"] ?: 0) + 1
         // Main track.
         val mainClips = p.main.clips
         for ((i, c) in mainClips.withIndex()) key(c.id) {
-            val isSel = c.id == selId
+            val isSel = if (multiOn) c.id in multiSel else c.id == selId
             val label = "${clipKindName(c.kind)} clip ${i + 1}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}" + clipExtra(c)
             val idx = order++
             Box(Modifier.a11yAt(c.id).semantics {
@@ -764,16 +1193,16 @@ fun Timeline(
                 contentDescription = label
                 if (isSel) selected = true // announced only when true, not "not selected" on every clip
                 traversalIndex = idx.toFloat()
-                onClick(if (isSel) "Deselect" else "Select") { vm.selectClip(if (isSel) null else c.id); true }
+                onClick(if (isSel) "Deselect" else "Select") { if (multiOn) vm.toggleMulti(c.id) else vm.selectClip(if (isSel) null else c.id); true }
                 customActions = buildList {
-                    add(act("Split at playhead") { vm.selectClip(c.id); vm.splitSelected(); true })
-                    add(act("Delete") { vm.selectClip(c.id); vm.deleteSelected(); Errors.toast("Clip deleted"); true })
+                    add(act("Split at playhead") { splitAt(c.id) })
+                    add(act("Delete") { delete(c.id) })
                     add(act("Trim start +0.1 seconds") { trimBy(c.id, true, 100_000) })
                     add(act("Trim start -0.1 seconds") { trimBy(c.id, true, -100_000) })
                     add(act("Trim end +0.1 seconds") { trimBy(c.id, false, 100_000) })
                     add(act("Trim end -0.1 seconds") { trimBy(c.id, false, -100_000) })
-                    if (i > 0) add(act("Move earlier") { vm.edit { pr -> TimelineEdit.reorderMain(pr, i, i - 1) }; true })
-                    if (i < mainClips.lastIndex) add(act("Move later") { vm.edit { pr -> TimelineEdit.reorderMain(pr, i, i + 1) }; true })
+                    if (i > 0) add(act("Move earlier") { moveMain(i, i - 1) })
+                    if (i < mainClips.lastIndex) add(act("Move later") { moveMain(i, i + 1) })
                     add(act("Move playhead to clip start") { vm.pause(); vm.seek(c.startUs, true); true })
                     if (i > 0) add(act("Transition before this clip") { vm.selectClip(null); vm.openPanel(Panel.Transition(c.id)); true })
                     if (isSel) keyframeActions(vm, c)?.let { addAll(it) }
@@ -796,13 +1225,18 @@ fun Timeline(
             role = Role.Button
             contentDescription = "Add clips"
             traversalIndex = (order++).toFloat()
-            onClick { onAddMain(); true }
+            onClick {
+                if (vm.current?.main?.locked == true) { Errors.toast("This lane is locked"); false } else { onAddMain(); true }
+            }
         })
-        // Overlay, text and audio rows.
-        val trackOrder = listOf(TrackKind.OVERLAY, TrackKind.TEXT, TrackKind.AUDIO)
-        for (k in trackOrder) for (t in p.tracks.filter { it.kind == k }) {
+        // Image, overlay, text and audio lanes, in display order.
+        for (row in rows(p)) {
+            if (row.kind != RowKind.TRACK) continue
+            val t = row.track!!
+            order = (laneIdx[row.key] ?: order) + 1
             for ((i, c) in t.clips.sortedBy { it.startUs }.withIndex()) key(c.id) {
-                val isSel = c.id == selId
+                val isSel = if (multiOn) c.id in multiSel else c.id == selId
+                val inGroup = multiOn && c.id in multiSel
                 val label = "${trackPrefix(t.kind, c.kind)}${clipKindName(c.kind)} clip ${i + 1}, ${spokenTime(c.startUs)} to ${spokenTime(c.endUs)}" + clipExtra(c)
                 val idx = order++
                 Box(Modifier.a11yAt(c.id).semantics {
@@ -810,28 +1244,31 @@ fun Timeline(
                     contentDescription = label
                     if (isSel) selected = true // announced only when true, not "not selected" on every clip
                     traversalIndex = idx.toFloat()
-                    onClick(if (isSel) "Deselect" else "Select") { vm.selectClip(if (isSel) null else c.id); true }
+                    onClick(if (isSel) "Deselect" else "Select") { if (multiOn) vm.toggleMulti(c.id) else vm.selectClip(if (isSel) null else c.id); true }
                     customActions = buildList {
-                        add(act("Split at playhead") { vm.selectClip(c.id); vm.splitSelected(); true })
-                        add(act("Delete") { vm.selectClip(c.id); vm.deleteSelected(); Errors.toast("Clip deleted"); true })
+                        add(act("Split at playhead") { splitAt(c.id) })
+                        add(act("Delete") { delete(c.id) })
                         add(act("Trim start +0.1 seconds") { trimBy(c.id, true, 100_000) })
                         add(act("Trim start -0.1 seconds") { trimBy(c.id, true, -100_000) })
                         add(act("Trim end +0.1 seconds") { trimBy(c.id, false, 100_000) })
                         add(act("Trim end -0.1 seconds") { trimBy(c.id, false, -100_000) })
-                        fun moveTo(start: Long): Boolean {
-                            val cur = vm.current?.clipById(c.id) ?: return false
-                            vm.edit { pr -> TimelineEdit.moveOverlay(pr, c.id, start.coerceAtLeast(0)).first }
-                            return vm.current?.clipById(c.id)?.startUs != cur.startUs
+                        if (inGroup) {
+                            // In a multi-selection the moves take the whole selection along, as dragging one clip does.
+                            add(act("Move selection earlier 0.5 seconds") { moveGroup(c.id) { -500_000L } })
+                            add(act("Move selection later 0.5 seconds") { moveGroup(c.id) { 500_000L } })
+                            add(act("Move selection to playhead") { moveGroup(c.id) { earliest -> vm.playhead.value - earliest } })
+                        } else {
+                            add(act("Move earlier 0.5 seconds") { moveTo(c.id, (vm.current?.clipById(c.id)?.startUs ?: c.startUs) - 500_000) })
+                            add(act("Move later 0.5 seconds") { moveTo(c.id, (vm.current?.clipById(c.id)?.startUs ?: c.startUs) + 500_000) })
+                            add(act("Move to playhead") { moveTo(c.id, vm.playhead.value) })
                         }
-                        add(act("Move earlier 0.5 seconds") { moveTo((vm.current?.clipById(c.id)?.startUs ?: c.startUs) - 500_000) })
-                        add(act("Move later 0.5 seconds") { moveTo((vm.current?.clipById(c.id)?.startUs ?: c.startUs) + 500_000) })
-                        add(act("Move to playhead") { moveTo(vm.playhead.value) })
                         add(act("Move playhead to clip start") { vm.pause(); vm.seek(c.startUs, true); true })
                         if (isSel) keyframeActions(vm, c)?.let { addAll(it) }
                     }
                 })
             }
         }
+        if (p.tracks.none { it.kind == TrackKind.AUDIO }) order = (laneIdx["lane:addAudio"] ?: order) + 1
         if (p.tracks.none { it.kind == TrackKind.AUDIO }) Box(Modifier.a11yAt("addAudio").semantics {
             role = Role.Button
             contentDescription = "Add audio"
@@ -839,6 +1276,7 @@ fun Timeline(
             onClick { onAddAudio(); true }
         })
         // Captions.
+        if (p.captions.isNotEmpty()) order = (laneIdx["lane:captions"] ?: order) + 1
         for ((i, c) in p.captions.withIndex()) key("c:" + c.id) {
             val isSel = c.id == selCapId
             val idx = order++
@@ -848,6 +1286,8 @@ fun Timeline(
                 if (isSel) selected = true // announced only when true, not "not selected" on every clip
                 traversalIndex = idx.toFloat()
                 onClick(if (isSel) "Deselect" else "Select") {
+                    // As with a touch: a multi-selection holds clips only, so say why the caption isn't selected.
+                    if (multiOn && !isSel) Errors.toast("Captions are edited in Captions, not in a multi-selection")
                     vm.select(if (isSel) Selection.None else Selection.CaptionSel(c.id))
                     if (!isSel) { vm.pause(); vm.seek(c.startUs, true) }
                     true
@@ -867,6 +1307,7 @@ fun Timeline(
         }
         // The playhead scrubber.
         PlayheadNode(Modifier.a11yAt("playhead"), vm, p.durationUs)
+        }
     }
 }
 
@@ -887,6 +1328,7 @@ private fun clipKindName(k: ClipKind) = when (k) {
     ClipKind.ADJUSTMENT -> "Adjustment"
 }
 
+/** Spoken prefix for a layer clip: "Overlay video clip" on an Overlay lane (photos and stickers say what they are). */
 private fun trackPrefix(t: TrackKind, k: ClipKind) = if (t == TrackKind.OVERLAY && (k == ClipKind.VIDEO || k == ClipKind.IMAGE)) "Overlay " else ""
 
 /** What else a clip's spoken label says: its text, a changed speed, muted. */
@@ -1129,5 +1571,99 @@ private fun drawOverlayClip(
                 drawRoundRect(tint, rr.topLeft, rr.size, CornerRadius(6 * dp), style = Stroke(2 * dp))
             }
         }
+    }
+}
+
+/** Accessibility order of each lane's label: the label, then the lane's items (as the timeline emits them). */
+private fun laneA11yIndex(rs: List<Row>, p: Project): Map<String, Int> {
+    val out = HashMap<String, Int>()
+    var order = 0
+    for (row in rs) {
+        out[row.key] = order++
+        order += when (row.kind) {
+            RowKind.MAIN -> p.main.clips.size + max(0, p.main.clips.size - 1) + 1
+            RowKind.TRACK -> row.track!!.clips.size
+            RowKind.ADD_AUDIO -> 1
+            RowKind.CAPTIONS -> p.captions.size
+        }
+    }
+    return out
+}
+
+/**
+ * A lane's label in the fixed column: icon and name ("Audio 2"), with marks for muted / hidden / locked. A
+ * heading for TalkBack. Tap: the lane's menu (mute, hide, lock, select all); long-press: select all its clips.
+ */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun LaneLabel(vm: EditorViewModel, p: Project, row: Row, index: Int, onAddAudio: () -> Unit, modifier: Modifier) {
+    var menu by remember { mutableStateOf(false) }
+    val t = row.track
+    val states = buildList {
+        if (t?.muted == true) add("muted")
+        if (t?.hidden == true) add("hidden")
+        if (t?.locked == true) add("locked")
+        if (row.kind == RowKind.CAPTIONS && !p.captionsVisible) add("hidden")
+    }
+    val clickLabel = if (row.kind == RowKind.ADD_AUDIO) "Add audio" else "Lane options"
+    Box(
+        modifier.fillMaxWidth()
+            .combinedClickable(
+                role = Role.Button,
+                onClickLabel = clickLabel,
+                onLongClickLabel = if (t != null && t.clips.isNotEmpty()) "Select all clips in this lane" else null,
+                onLongClick = if (t != null && t.clips.isNotEmpty()) ({ vm.selectAllInTrack(t.id) }) else null,
+                onClick = { if (row.kind == RowKind.ADD_AUDIO) onAddAudio() else menu = true },
+            )
+            .semantics {
+                heading()
+                contentDescription = "${row.label} lane" + if (states.isEmpty()) "" else ", " + states.joinToString(", ")
+                traversalIndex = index.toFloat()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(Modifier.clearAndSetSemantics {}, horizontalAlignment = Alignment.CenterHorizontally) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(laneIcon(row.kind, t?.kind), null, tint = if (states.isEmpty()) Palette.Muted else Palette.Border, modifier = Modifier.size(if (row.kind == RowKind.MAIN) 18.dp else 14.dp))
+                if (t?.muted == true) Icon(Icons.AutoMirrored.Filled.VolumeOff, null, tint = Palette.Accent, modifier = Modifier.size(11.dp))
+                if (t?.hidden == true || (row.kind == RowKind.CAPTIONS && !p.captionsVisible)) Icon(Icons.Default.VisibilityOff, null, tint = Palette.Accent, modifier = Modifier.size(11.dp))
+                if (t?.locked == true) Icon(Icons.Default.Lock, null, tint = Palette.Accent, modifier = Modifier.size(11.dp))
+            }
+            Text(row.label, fontSize = 10.sp, color = Palette.Text, maxLines = 1, overflow = TextOverflow.Ellipsis, lineHeight = 12.sp)
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            fun item(text: String, f: () -> Unit) = @Composable { DropdownMenuItem(text = { Text(text) }, onClick = { menu = false; f() }) }
+            if (row.kind == RowKind.CAPTIONS) {
+                item(if (p.captionsVisible) "Hide captions" else "Show captions") { vm.edit { it.copy(captionsVisible = !it.captionsVisible) } }()
+            } else if (t != null) {
+                // Lanes that can sound: audio, the main line and Overlay (picture-in-picture video plays its sound, and
+                // hiding the lane doesn't silence it); also any lane holding a clip with sound, or already muted.
+                val sound = t.kind == TrackKind.AUDIO || t.kind == TrackKind.MAIN || t.kind == TrackKind.OVERLAY ||
+                    t.muted || t.clips.any { it.hasSound }
+                val picture = t.kind != TrackKind.AUDIO
+                if (sound) item(if (t.muted) "Unmute lane" else "Mute lane") { vm.updateTrack(t.id) { it.copy(muted = !it.muted) } }()
+                if (picture) item(if (t.hidden) "Show lane" else "Hide lane") { vm.updateTrack(t.id) { it.copy(hidden = !it.hidden) } }()
+                item(if (t.locked) "Unlock lane" else "Lock lane") { vm.updateTrack(t.id) { it.copy(locked = !it.locked) } }()
+                if (t.clips.isNotEmpty()) item("Select all clips") { vm.selectAllInTrack(t.id) }()
+            }
+        }
+    }
+}
+
+/** Multi-select mode: a check badge and outline on picked clips, an empty circle on the others. */
+private fun drawMultiMark(ds: DrawScope, r: Rect, picked: Boolean, dp: Float) = with(ds) {
+    if (r.right < 0f || r.left > size.width) return@with
+    val c = Offset(max(r.left, 0f) + 12 * dp, r.top + 12 * dp)
+    if (c.x > r.right - 4 * dp) return@with
+    if (picked) {
+        drawRoundRect(Palette.Accent, r.topLeft, r.size, CornerRadius(6 * dp), style = Stroke(3 * dp))
+        drawCircle(Palette.Accent, 8 * dp, c)
+        val check = Path().apply {
+            moveTo(c.x - 4 * dp, c.y); lineTo(c.x - 1 * dp, c.y + 3 * dp); lineTo(c.x + 4.5f * dp, c.y - 3 * dp)
+        }
+        drawPath(check, Palette.OnAccent, style = Stroke(2 * dp, cap = StrokeCap.Round))
+    } else {
+        drawCircle(Color.Black.copy(alpha = 0.35f), 8 * dp, c)
+        drawCircle(Color.White, 8 * dp, c, style = Stroke(1.5f * dp))
     }
 }

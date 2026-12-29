@@ -61,6 +61,7 @@ import com.videotbd.core.MediaKind
 import com.videotbd.core.Project
 import com.videotbd.core.Speed
 import com.videotbd.core.TimelineEdit
+import com.videotbd.core.newId
 import com.videotbd.engine.EffectCatalog
 import com.videotbd.engine.Luts
 import kotlinx.coroutines.Dispatchers
@@ -121,6 +122,8 @@ fun FiltersPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
         }
     }
     val f = c.filter
+    // Intensity changes the clips that have a filter: in a batch it follows the first of those, not only the first clip.
+    val withFilter = (LocalBatchTargets.current?.clips ?: listOf(c)).firstNotNullOfOrNull { it.filter }
     PanelScaffold("Filters", close) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             Tile("Import .cube", false, {
@@ -128,53 +131,77 @@ fun FiltersPanel(vm: EditorViewModel, p: Project, c: Clip, close: () -> Unit) {
                     val id = safe("Import LUT", null) { Luts.importCube(ctx, uri) }
                     if (id != null) {
                         cubesVersion++
-                        vm.editClip { it.copy(filter = Filter(id, it.filter?.intensity ?: 1f)) }
+                        vm.editTargets(c) { it.copy(filter = Filter(id, it.filter?.intensity ?: 1f)) }
                     }
                 }
             }) { Icon(Icons.Default.Add, null, tint = Palette.Text) }
-            Tile("None", f == null, { vm.editClip { it.copy(filter = null) } }) {
+            Tile("None", f == null, { vm.editTargets(c) { it.copy(filter = null) } }) {
                 previews["none"]?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) } ?: Icon(Icons.Default.Close, null, tint = Palette.Muted)
             }
             for (look in Luts.looks.map { it.id to it.name } + cubes.mapIndexed { i, id -> id to "LUT ${i + 1}" }) {
                 val (id, name) = look
-                Tile(name, f?.lutId == id, { vm.editClip { it.copy(filter = Filter(id, it.filter?.intensity ?: 1f)) } }) {
+                Tile(name, f?.lutId == id, { vm.editTargets(c) { it.copy(filter = Filter(id, it.filter?.intensity ?: 1f)) } }) {
                     previews[id]?.let { Image(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
                 }
             }
         }
-        ValueSlider("Intensity", (f?.intensity ?: 1f) * 100, 0f..100f,
-            { v -> vm.editClip("filter-${c.id}") { it.copy(filter = it.filter?.copy(intensity = v / 100)) } }, { vm.seal() }, { "%.0f".format(it) }, enabled = f != null)
+        ValueSlider("Intensity", (withFilter?.intensity ?: 1f) * 100, 0f..100f,
+            { v -> vm.editTargets(c, "filter-${c.id}") { it.copy(filter = it.filter?.copy(intensity = v / 100)) } }, { vm.seal() }, { "%.0f".format(it) }, enabled = withFilter != null)
         Spacer(Modifier.height(8.dp))
     }
 }
 
+private fun adjustOf(c: Clip): Effect? = c.effects.firstOrNull { it.type == "adjust" }
+
 @Composable
 fun AdjustPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
-    val adj = c.effects.firstOrNull { it.type == "adjust" }
-    val t = vm.localTime(c)
-    fun setParam(id: String, v: Float) = vm.editClip("adj-${c.id}-$id") { cl ->
-        val cur = cl.effects.firstOrNull { it.type == "adjust" } ?: Effect(type = "adjust")
+    val bt = LocalBatchTargets.current
+    val anyAdjusted = (bt?.clips ?: listOf(c)).any { adjustOf(it) != null }
+    fun setParam(id: String, v: Float) = vm.editTargets(c, "adj-${c.id}-$id") { cl ->
+        val cur = adjustOf(cl) ?: Effect(type = "adjust")
         val prev = cur.params[id] ?: AnimFloat(EffectCatalog.adjust.params.first { it.id == id }.default)
-        val next = cur.copy(params = cur.params + (id to vm.setAnim(prev, cl, v)))
+        // A keyframed setting on a batch clip the playhead isn't over keeps its keys (see panelAnim).
+        val nv = vm.panelAnim(bt != null, prev, cl, v) ?: return@editTargets cl
+        val next = cur.copy(params = cur.params + (id to nv))
         cl.copy(effects = if (cl.effects.any { it.type == "adjust" }) cl.effects.map { if (it.type == "adjust") next else it } else listOf(next) + cl.effects)
     }
     PanelScaffold("Adjust", close, actions = {
-        IconButton(onClick = { vm.editClip { cl -> cl.copy(effects = cl.effects.filter { it.type != "adjust" }) } }, enabled = adj != null) {
-            Icon(Icons.Default.RestartAlt, "Reset", tint = if (adj != null) Palette.Text else Palette.Border)
+        IconButton(onClick = { vm.editTargets(c) { cl -> cl.copy(effects = cl.effects.filter { it.type != "adjust" }) } }, enabled = anyAdjusted) {
+            Icon(Icons.Default.RestartAlt, "Reset", tint = if (anyAdjusted) Palette.Text else Palette.Border)
         }
     }) {
         Scroll {
             for (pi in EffectCatalog.adjust.params) {
-                val v = adj?.params?.get(pi.id)?.at(t) ?: pi.default
+                // In a batch each slider shows the first clip a change of its setting reaches.
+                val reach = bt?.reach { adjustOf(it)?.params?.get(pi.id) }
+                val shown = reach?.shown ?: c
+                val v = adjustOf(shown)?.params?.get(pi.id)?.at(vm.localTime(shown)) ?: pi.default
                 ValueSlider(pi.label, v, pi.min..pi.max, { nv -> setParam(pi.id, if (kotlin.math.abs(nv - pi.default) < (pi.max - pi.min) * 0.015f) pi.default else nv) }, { vm.seal() },
-                    { "%.0f".format(it * 100 / maxOf(kotlin.math.abs(pi.max), kotlin.math.abs(pi.min))) })
+                    { "%.0f".format(it * 100 / maxOf(kotlin.math.abs(pi.max), kotlin.math.abs(pi.min))) }, enabled = reach == null || reach.shown != null)
+            }
+            bt?.reach { cl -> adjustOf(cl)?.params?.values?.firstOrNull { it.animated } }?.note("A setting")?.let {
+                Text(it, color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             }
         }
     }
 }
 
+/**
+ * Where the effect of [type] at [rank] (the clip's 1st, 2nd... effect of that type) is on [cl]: the index of the
+ * clip's effect of that type at the same rank, else of its last one of that type; -1 when it has none.
+ *
+ * A batch edit matches effects this way, not by id: an effect added to clips one at a time has its own id on each,
+ * so matching the first clip's id would change that clip alone.
+ */
+private fun effectIndex(cl: Clip, type: String, rank: Int): Int {
+    val same = cl.effects.indices.filter { cl.effects[it].type == type }
+    return same.getOrNull(rank) ?: same.lastOrNull() ?: -1
+}
+
 @Composable
 fun EffectsPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
+    val bt = LocalBatchTargets.current
+    val batch = bt != null
     val applied = c.effects.filter { it.type != "adjust" }
     var activeId by remember(c.id) { mutableStateOf(applied.lastOrNull()?.id) }
     val active = applied.firstOrNull { it.id == activeId }
@@ -184,30 +211,65 @@ fun EffectsPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
     PanelScaffold("Effects", close) {
         Scroll {
             if (applied.isNotEmpty()) {
-                SectionLabel("On this clip")
+                // In a batch the first clip's effects stand for the same effects on every clip (see effectIndex).
+                SectionLabel(if (batch) "On the first clip" else "On this clip")
                 PillRow {
                     for (e in applied) Pill((EffectCatalog.get(e.type)?.name ?: e.type) + if (!e.enabled) " (off)" else "", e.id == activeId, { activeId = e.id })
                 }
             }
             if (active != null) {
                 val info = EffectCatalog.get(active.type)
+                val name = info?.name ?: active.type
+                val type = active.type
+                val rank = applied.filter { it.type == type }.indexOfFirst { it.id == active.id }
+                // Changes the matching effect on every clip that has one (the shown one is the first clip's own).
+                fun editMatching(mergeKey: String? = null, f: (Clip, Int) -> Clip) = vm.editTargets(c, mergeKey) { cl ->
+                    val i = effectIndex(cl, type, rank)
+                    if (i < 0) cl else f(cl, i)
+                }
                 Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-                    val name = info?.name ?: active.type
-                    androidx.compose.material3.IconToggleButton(checked = active.enabled, onCheckedChange = { on -> vm.editClip { cl -> cl.copy(effects = cl.effects.map { if (it.id == active.id) it.copy(enabled = on) else it }) } }) {
+                    androidx.compose.material3.IconToggleButton(checked = active.enabled, onCheckedChange = { on ->
+                        editMatching { cl, i -> cl.copy(effects = cl.effects.mapIndexed { j, e -> if (j == i) e.copy(enabled = on) else e }) }
+                    }) {
                         Icon(if (active.enabled) Icons.Default.Visibility else Icons.Default.VisibilityOff, "Show $name", tint = Palette.Text)
                     }
-                    IconButton(onClick = { vm.editClip { cl -> cl.copy(effects = cl.effects.filter { it.id != active.id }) }; activeId = null }) {
+                    IconButton(onClick = { editMatching { cl, i -> cl.copy(effects = cl.effects.filterIndexed { j, _ -> j != i }) }; activeId = null }) {
                         Icon(Icons.Default.Delete, "Remove $name", tint = Palette.Text)
                     }
                 }
-                for (pi in info?.params.orEmpty()) {
-                    val v = active.params[pi.id]?.at(t) ?: pi.default
+                val missing = bt?.clips?.count { effectIndex(it, type, rank) < 0 } ?: 0
+                if (bt != null && missing > 0) Text(
+                    if (missing == 1) "1 of the ${bt.clips.size} clips doesn't have $name yet: changing a setting adds it."
+                    else "$missing of the ${bt.clips.size} clips don't have $name yet: changing a setting adds it to them.",
+                    color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                )
+                val params = info?.params.orEmpty()
+                for (pi in params) {
+                    // In a batch the slider shows the first clip a change reaches (see panelAnim); a clip without the
+                    // effect gets it, so it counts as reached and shows the first clip's value until then.
+                    val reach = bt?.reach { cl -> effectIndex(cl, type, rank).takeIf { it >= 0 }?.let { cl.effects[it].params[pi.id] } }
+                    val shown = reach?.shown ?: c
+                    val si = effectIndex(shown, type, rank)
+                    val v = if (si < 0) active.params[pi.id]?.at(t) ?: pi.default else shown.effects[si].params[pi.id]?.at(vm.localTime(shown)) ?: pi.default
                     ValueSlider(pi.label, v, pi.min..pi.max, { nv ->
-                        vm.editClip("fx-${active.id}-${pi.id}") { cl ->
-                            cl.copy(effects = cl.effects.map { e -> if (e.id != active.id) e else e.copy(params = e.params + (pi.id to vm.setAnim(e.params[pi.id] ?: AnimFloat(pi.default), cl, nv))) })
+                        vm.editTargets(c, "fx-${active.id}-${pi.id}") { cl ->
+                            val i = effectIndex(cl, type, rank)
+                            if (i < 0) {
+                                // A batch clip without the effect gets it as the first clip shows it, with this change.
+                                if (!batch) return@editTargets cl
+                                val e = Effect(type = type, enabled = active.enabled,
+                                    params = params.associate { it.id to AnimFloat(it.default) } + active.params.mapValues { AnimFloat(it.value.at(t)) } + (pi.id to AnimFloat(nv)))
+                                cl.copy(effects = cl.effects + e)
+                            } else {
+                                val e = cl.effects[i]
+                                val next = vm.panelAnim(batch, e.params[pi.id] ?: AnimFloat(pi.default), cl, nv) ?: return@editTargets cl
+                                cl.copy(effects = cl.effects.mapIndexed { j, x -> if (j == i) x.copy(params = x.params + (pi.id to next)) else x })
+                            }
                         }
-                    }, { vm.seal() }, { "%.2f".format(it) })
+                    }, { vm.seal() }, { "%.2f".format(it) }, enabled = reach == null || reach.shown != null)
                 }
+                bt?.reach { cl -> effectIndex(cl, type, rank).takeIf { it >= 0 }?.let { i -> cl.effects[i].params.values.firstOrNull { it.animated } } }
+                    ?.note("A setting")?.let { Text(it, color = Palette.Muted, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) }
             }
             PillRow { for (k in categories) Pill(k, k == cat, { cat = k }) }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -215,7 +277,8 @@ fun EffectsPanel(vm: EditorViewModel, c: Clip, close: () -> Unit) {
                     val on = applied.any { it.type == info.id }
                     Tile(info.name, on, {
                         val e = Effect(type = info.id, params = info.params.associate { it.id to AnimFloat(it.default) })
-                        vm.editClip { it.copy(effects = it.effects + e) }
+                        // Every clip of a batch gets the effect, each its own copy (the shown clip keeps e's id).
+                        vm.editTargets(c) { cl -> cl.copy(effects = cl.effects + if (cl.id == c.id) e else e.copy(id = newId())) }
                         activeId = e.id
                     }) { EffectGlyph(info.code) }
                 }

@@ -285,7 +285,7 @@ class Compositor(private val context: Context) {
                 if (t >= c.startUs - 700_000 && t < c.endUs + 300_000) wanted[c.id] = c
             }
         }
-        if (project.canvas.fill == CanvasFill.BLUR) project.main.clips.filter { t >= it.startUs - 700_000 && t < it.endUs + 300_000 && it.kind == ClipKind.VIDEO }.forEach { wanted[it.id] = it }
+        if (project.canvas.fill == CanvasFill.BLUR && !project.main.hidden) project.main.clips.filter { t >= it.startUs - 700_000 && t < it.endUs + 300_000 && it.kind == ClipKind.VIDEO }.forEach { wanted[it.id] = it }
         // Keep the nearest ones within the decoder budget.
         val keep = wanted.values.sortedBy { if (t in it.startUs until it.endUs) 0L else abs(it.startUs - t) }.take(maxDecoders).associateBy { it.id }
         val iter = videos.entries.iterator()
@@ -687,6 +687,8 @@ class Compositor(private val context: Context) {
             }
             CanvasFill.BLUR -> {
                 base.clear(0f, 0f, 0f, 1f)
+                // A hidden Video lane must not show up as its own blurred background either.
+                if (project.main.hidden) return
                 val c = project.main.clips.lastOrNull { t >= it.startUs && t < it.endUs } ?: return
                 if (c.kind != ClipKind.VIDEO && c.kind != ClipKind.IMAGE) return
                 // The clip covering a small FBO, blurred twice, stretched over the canvas.

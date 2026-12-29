@@ -94,6 +94,46 @@ object Transcript {
         return TimelineEdit.mergeRanges(speech + cores).map { Word("", it.first, it.last) }
     }
 
+    /**
+     * Where pauses and fillers may be cut: the time covered by clips that carry speech. Without a [selection]:
+     * video clips with sound (any lane) and audio clips that hold voice (sound taken from a video, voice-overs,
+     * text to speech). With a selection: only the selected clips that have sound. Photos, text and colour clips
+     * never count (a silent photo is not a pause to cut), nor does music unless it is selected.
+     */
+    fun speechSpans(p: Project, selection: Set<String> = emptySet()): List<LongRange> {
+        fun hasSound(c: Clip): Boolean {
+            val m = p.mediaById(c.mediaId) ?: return false
+            return when (c.kind) {
+                ClipKind.VIDEO -> m.hasAudio && !c.freeze
+                ClipKind.AUDIO -> true
+                else -> false
+            }
+        }
+        fun voice(c: Clip): Boolean {
+            val m = p.mediaById(c.mediaId) ?: return false
+            return when (c.kind) {
+                ClipKind.VIDEO -> m.hasAudio && !c.freeze && !c.audio.muted
+                ClipKind.AUDIO -> m.kind == MediaKind.VIDEO || m.name.startsWith("Voice-over") || m.name.startsWith("Speech")
+                else -> false
+            }
+        }
+        val clips = p.tracks.filter { !it.muted }.flatMap { it.clips }
+        val chosen = if (selection.isEmpty()) clips.filter { voice(it) } else clips.filter { it.id in selection && hasSound(it) }
+        return TimelineEdit.mergeRanges(chosen.map { it.startUs..it.endUs })
+    }
+
+    /** The parts of [ranges] inside [spans] (both sorted or not; the result is merged and sorted). */
+    fun restrict(ranges: List<LongRange>, spans: List<LongRange>): List<LongRange> {
+        val s = TimelineEdit.mergeRanges(spans)
+        val out = ArrayList<LongRange>()
+        for (r in TimelineEdit.mergeRanges(ranges)) for (span in s) {
+            val a = maxOf(r.first, span.first)
+            val b = minOf(r.last, span.last)
+            if (b > a) out += a..b
+        }
+        return TimelineEdit.mergeRanges(out)
+    }
+
     /** Ranges for the chosen words (by index), joining neighbours into one range. */
     fun wordRanges(words: List<Word>, indices: Set<Int>): List<LongRange> {
         val out = mutableListOf<LongRange>()
